@@ -79,7 +79,6 @@ def _normalize_shots(raw_shots: list | None, *, frame_rate: float = 24.0) -> lis
         fc = max(MIN_FL2V_FRAMES, _duration_to_minimax_frames(dur, frame_rate))
         dim_src = start or end
         row = {
-            "cache_id": str(item.get("id") or ""),
             "source_index": i,
             "start": (
                 {
@@ -120,6 +119,8 @@ def _normalize_shots(raw_shots: list | None, *, frame_rate: float = 24.0) -> lis
             row["continuityFromPrev"] = item.get("continuityFromPrev")
         elif "continuity_from_prev" in item:
             row["continuity_from_prev"] = item.get("continuity_from_prev")
+        if "loras" in item:
+            row["loras"] = item.get("loras")
         out.append(row)
         cursor += fc
     return out
@@ -524,6 +525,7 @@ def build_fl2v_director_plan(
         _parse_run_selection,
         _resolve_export_mode,
     )
+    from .segment_loras import normalize_lora_rows
 
     global_block = timeline.get("global") or {}
     task_type = global_block.get("taskType") or global_task_type or task_type_option_label(
@@ -656,9 +658,9 @@ def build_fl2v_director_plan(
         start_img, end_img = _unify_fl2v_pair_canvas(start_img, end_img)
         refs: list[SegmentRef] = []
         if start_img is not None:
-            refs.append(SegmentRef(index=0, tensor=start_img[:1].clone(), image_file=start_kf.get("imageFile", "")))
+            refs.append(SegmentRef(index=0, tensor=start_img[:1].clone()))
         if end_img is not None:
-            refs.append(SegmentRef(index=1, tensor=end_img[:1].clone(), image_file=end_kf.get("imageFile", "")))
+            refs.append(SegmentRef(index=1, tensor=end_img[:1].clone()))
 
         # Last-only: no source_clip — otherwise held end would be read as first_frame.
         # Empty shot: dummy clip; ImageToVideo gets no keyframes (text-to-video).
@@ -678,7 +680,6 @@ def build_fl2v_director_plan(
         segments.append(
             SegmentPlan(
                 index=plan_index,
-                cache_id=str(shot.get("cache_id") or (start_kf or end_kf or {}).get("id") or ""),
                 start_frame=start_f,
                 end_frame=end_f,
                 prompt=full_prompt,
@@ -692,6 +693,7 @@ def build_fl2v_director_plan(
                     shot if isinstance(shot, dict) else {},
                     segment_index=plan_index,
                 ),
+                loras=normalize_lora_rows(shot.get("loras") if isinstance(shot, dict) else None),
             )
         )
         plan_index += 1

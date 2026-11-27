@@ -56,7 +56,7 @@
         ]
       },
       "widgets_values": [
-        "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "minimax_h3_ref2va_pruned_bf16.safetensors",
         "default"
       ]
     },
@@ -466,7 +466,7 @@
       },
       "widgets_values": [
         "v2v — 视频转视频(Video to Video)",
-        "Keep the scene from <Video 1>. Soft cinematic relight, gentle camera push-in, light rain. Preserve subject identity and framing. Audio: soft rain and distant city ambience. No text or logos.",
+        "",
         "采样设置",
         1.0,
         42,
@@ -476,7 +476,7 @@
         480,
         864,
         124,
-        "{\"version\": 4, \"editMode\": \"global\", \"timelineMode\": \"video\", \"totalFrames\": 124, \"frameRate\": 24.0, \"width\": 864, \"height\": 480, \"refMaxSize\": 864, \"output\": {\"mode\": \"fixed\", \"longEdge\": 864, \"width\": 864, \"height\": 480, \"maxExportFrames\": 0, \"exportMode\": \"all\", \"continuityEnabled\": false, \"continuityOverlapFrames\": 9}, \"videoClips\": [], \"video\": {\"fileName\": \"\", \"videoFile\": \"\", \"subfolder\": \"\", \"type\": \"input\", \"frames\": [], \"frameMap\": []}, \"global\": {\"taskType\": \"v2v — 视频转视频(Video to Video)\", \"prompt\": \"Keep the scene from <Video 1>. Soft cinematic relight, gentle camera push-in, light rain. Preserve subject identity and framing. Audio: soft rain and distant city ambience. No text or logos.\", \"refs\": [], \"referenceVideo\": {}, \"continuousReference\": false, \"genImage\": {\"imageFile\": \"\"}}, \"segments\": [{\"id\": \"s0\", \"start\": 0, \"length\": 124, \"frameCount\": 124, \"durationSec\": 5, \"prompt\": \"\", \"taskType\": \"\", \"refs\": [], \"referenceVideo\": {}, \"genImage\": {\"imageFile\": \"\"}, \"negativePrompt\": \"\"}], \"gen\": {\"defaultFrameCount\": 124}, \"runSelectEnabled\": false, \"runSelection\": []}",
+        "{\"version\": 4, \"editMode\": \"global\", \"timelineMode\": \"video\", \"totalFrames\": 124, \"frameRate\": 24, \"width\": 864, \"height\": 480, \"refMaxSize\": 864, \"output\": {\"mode\": \"fixed\", \"longEdge\": 864, \"width\": 864, \"height\": 480, \"maxExportFrames\": 0, \"exportMode\": \"all\", \"continuityEnabled\": false, \"continuityOverlapFrames\": 9}, \"videoClips\": [], \"video\": {}, \"global\": {\"taskType\": \"v2v — 视频转视频(Video to Video)\", \"prompt\": \"\", \"refs\": [], \"referenceVideo\": {}, \"continuousReference\": false, \"genImage\": {}}, \"segments\": [{\"id\": \"s0\", \"start\": 0, \"length\": 124, \"frameCount\": 124, \"durationSec\": 5, \"prompt\": \"\", \"taskType\": \"\", \"refs\": [], \"referenceVideo\": {}, \"genImage\": {}, \"negativePrompt\": \"\"}], \"gen\": {\"defaultFrameCount\": 124}, \"runSelectEnabled\": false, \"runSelection\": []}",
         "高级采样 Advanced",
         25,
         "res_multistep",
@@ -703,30 +703,6 @@
         "Node name for S&R": "PreviewAny"
       },
       "widgets_values": []
-    },
-    {
-      "id": 11,
-      "type": "MarkdownNote",
-      "pos": [
-        -720,
-        620
-      ],
-      "size": [
-        360,
-        320
-      ],
-      "flags": {},
-      "order": 10,
-      "mode": 0,
-      "inputs": [],
-      "outputs": [],
-      "title": "MiniMax H3 Director · v2v",
-      "properties": {},
-      "widgets_values": [
-        "## MiniMax H3 Director — 视频编辑 (v2v)\n\n1. UNET 请使用 **ref2va** 权重\n   `minimax_h3_ref2va_pruned_int8_convrot.safetensors`\n2. 导演台点「上传视频」，按时间轴分段并填写提示词\n3. 每段源画面自动作为 `<Video 1>`（可手写标签；缺省会自动补）\n4. 连接 audio_vae 后 Queue Prompt\n"
-      ],
-      "color": "#432",
-      "bgcolor": "#653"
     }
   ],
   "links": [
@@ -860,7 +836,6 @@
   "config": {},
   "extra": {
     "frontendVersion": "1.23.0",
-    "note": "MiniMax H3 Director · v2v",
     "ds": {
       "scale": 0.85,
       "offset": [

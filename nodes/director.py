@@ -178,6 +178,8 @@ class MiniMaxH3Director:
                     "FLOAT",
                     {"default": 3.0, "min": 0.01, "max": 100.0, "step": 0.01, "tooltip": "MiniMaxH3SigmaShift shift_audio."},
                 ),
+                "capture_segments": ("BOOLEAN", {"default": False,
+                    "tooltip": "Retain actual decoded segment outputs for downstream processing. Uses host RAM; sampling is unchanged."}),
                 **director_perf_inputs(),
                 "sigmas": (
                     "SIGMAS",
@@ -191,8 +193,18 @@ class MiniMaxH3Director:
                         ),
                     },
                 ),
+                "vsr": (
+                    "MMX_DIR_VSR",
+                    {
+                        "tooltip": (
+                            "可选 RelayVSR。不接时和以前一样。"
+                            "接上后，在一采、二采、修脸都完成以后，对成片再做一次视频放大采样。"
+                            "有二采就在二采后面，有修脸就在修脸后面。音频和帧数不变。"
+                        ),
+                    },
+                ),
             },
-            "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT"},
+            "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
     @classmethod
@@ -229,19 +241,32 @@ class MiniMaxH3Director:
                     "face_refine: expected MiniMax H3 Director FaceRefine "
                     f"(MMX_DIR_FACE_REFINE), linked node returns {got_face}."
                 )
+            got_vsr = input_types.get("vsr")
+            if got_vsr is not None and got_vsr != "MMX_DIR_VSR":
+                return (
+                    "vsr: expected MiniMax H3 Director RelayVSR "
+                    f"(MMX_DIR_VSR), linked node returns {got_vsr}."
+                )
         return True
 
     @classmethod
-    def IS_CHANGED(cls, unique_id=None, **kwargs):
+    def IS_CHANGED(cls, unique_id=None, cache_name=None, **kwargs):
         # Do not return NaN: that would re-run every Director queue even when
         # confirm_first_pass is off. Linked Refine is None here, so fingerprint
         # the .pre cache files that only the confirmation hold writes.
         del kwargs
-        from ..director.segment_cache import first_pass_cache_disk_signature
+        from ..director.segment_cache import (
+            first_pass_cache_disk_signature,
+            resolve_segment_cache_key,
+        )
 
-        return first_pass_cache_disk_signature(unique_id)
+        # Must resolve the same directory the executor will read/write, otherwise
+        # the confirm-first-pass hold never sees its own written .pre cache.
+        return first_pass_cache_disk_signature(
+            resolve_segment_cache_key(cache_name, unique_id)
+        )
 
-    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "INT", "IMAGE", "STRING", "IMAGE", "IMAGE", "VIDEO", "STRING")
+    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "INT", "IMAGE", "STRING", "IMAGE", "IMAGE", "MMX_DIR_SEGMENTS")
     RETURN_NAMES = (
         "images",
         "audio",
@@ -251,10 +276,9 @@ class MiniMaxH3Director:
         "report",
         "images_pre_refine",
         "images_pre_face_refine",
-        "stream_video",
-        "stream_file",
+        "segments",
     )
-    OUTPUT_IS_LIST = (True, True, False, False, True, False, True, True, False, False)
+    OUTPUT_IS_LIST = (True, True, False, False, True, False, True, True, False)
     FUNCTION = "execute"
     CATEGORY = _CATEGORY
     DESCRIPTION = (
@@ -267,10 +291,10 @@ class MiniMaxH3Director:
         "Optional selflift accepts MiniMax H3 Director SelfLift "
         "(progressive first-pass on this canvas). Optional refine accepts MiniMax H3 Director Refine "
         "(second sample / upscale). Optional face_refine accepts MiniMax H3 Director FaceRefine "
-        "(crop / re-sample / stitch). images_pre_refine is the first-pass video before refine. "
+        "(crop / re-sample / stitch). Optional vsr accepts MiniMax H3 Director RelayVSR "
+        "(upscale after refine and face refine). images_pre_refine is the first-pass video before refine. "
         "images_pre_face_refine is the video before face stitch "
         "(blocked unless FaceRefine is connected and「输出修脸前」is on). "
-        "Stream export writes MP4 and exposes stream_video / stream_file without a full IMAGE batch. "
         "Defaults: 0.4MP 16:9 (864×480), 5s / 124 frames @ 24 fps."
     )
 
@@ -289,7 +313,6 @@ class MiniMaxH3Director:
         total_frames,
         timeline_data,
         unique_id=None,
-        prompt=None,
         i2v_groups=None,
         r2v_groups=None,
         semantic_bridge=None,
@@ -297,6 +320,7 @@ class MiniMaxH3Director:
         refine=None,
         face_refine=None,
         sigmas=None,
+        vsr=None,
         steps=25,
         sampler="res_multistep",
         scheduler="simple",
@@ -307,9 +331,12 @@ class MiniMaxH3Director:
         clear_vram_between_segments=True,
         clear_vram_before_refine=False,
         clear_vram_before_face_refine=False,
+        clear_vram_before_decode=False,
         cache_frames_codec="raw",
         export_source_images=False,
         export_pre_face_refine=False,
+        cache_name="",
+        capture_segments=False,
         **kwargs,
     ):
         del kwargs
@@ -330,9 +357,9 @@ class MiniMaxH3Director:
             selflift=selflift,
             refine=refine,
             face_refine=face_refine,
+            vsr=vsr,
         )
-        from ..director.model_validation import validate_director_models
-        plan.validation_warnings = validate_director_models(plan, prompt, unique_id)
+        plan.capture_segments = bool(capture_segments)
         codec = str(cache_frames_codec or "raw").strip().lower()
         plan.cache_frames_codec = "ffv1" if codec == "ffv1" else "raw"
 
@@ -341,6 +368,7 @@ class MiniMaxH3Director:
                 execute_director_plan_core(
                     plan,
                     node_id=unique_id,
+                    cache_name=cache_name,
                     model=model,
                     vae=video_vae,
                     audio_vae=audio_vae,
@@ -356,6 +384,7 @@ class MiniMaxH3Director:
                     clear_vram_between_segments=clear_vram_between_segments,
                     clear_vram_before_refine=clear_vram_before_refine,
                     clear_vram_before_face_refine=clear_vram_before_face_refine,
+                    clear_vram_before_decode=clear_vram_before_decode,
                     export_pre_face_refine=export_pre_face_refine,
                 )
             )
@@ -375,18 +404,13 @@ class MiniMaxH3Director:
                 export_pre_face_refine=export_pre_face_refine,
                 block_final_images=held_for_confirmation,
             )
-            from ..director.run_status import write_run_status, completion_message
-            from ..director.progress import report_director_finish
-            write_run_status(plan)
-            report_director_finish(unique_id, len(plan.run_indices) if plan.run_indices is not None else len(plan.segments), completion_message(plan))
-            return result
-        except Exception as exc:
-            from ..director.run_status import write_run_status
-            try:
-                write_run_status(plan, error=exc)
-            except OSError:
-                pass
-            raise
+            from comfy_execution.graph import ExecutionBlocker
+            segments = getattr(plan, "actual_segment_outputs", None)
+            if capture_segments and not held_for_confirmation:
+                from ..director.segment_outputs import bind_final_images
+                segments = bind_final_images(segments, result[0])
+            return (*result, segments if capture_segments and not held_for_confirmation
+                    else ExecutionBlocker(None))
         finally:
             # Full source/reference PCM is execution-scoped.
             cache = getattr(plan, "audio_decode_cache", None)

@@ -145,6 +145,37 @@ def director_perf_inputs() -> dict:
                 ),
             },
         ),
+        # 必须追加在数组末尾：前端按**位置**恢复 widgets_values（本机
+        # Comfy.Workflow.NamedValuesRestore 默认关），插在中间会让旧工作流
+        # 后面所有控件的取值整体错位。
+        "cache_name": (
+            "STRING",
+            {
+                "default": "",
+                "tooltip": (
+                    "分段缓存目录：output/minimax_seg_cache/<这个名字>_<节点id>/。"
+                    "留空 = 只用节点 id（旧行为，已有缓存目录不变）。"
+                    "填了名字后，同一张图里的不同导演台、以及节点 id 不同的工作流会分开存放。"
+                    "复制工作流后节点 id 通常不变，名字也相同的话仍然共用一个目录；要隔开就改名字。"
+                    "非法字符 / \\ : * ? \" < > | 会自动替换成下划线。"
+                ),
+            },
+        ),
+        # 同样必须追加在 cache_name 之后（数组末尾）：前端按位置恢复
+        # widgets_values，插在中间会让旧工作流后面的控件取值整体错位。
+        "clear_vram_before_decode": (
+            "BOOLEAN",
+            {
+                "default": False,
+                "tooltip": (
+                    "解码前清理显存（只卸 DiT）：采样结束、视频 VAE 解码开始前，"
+                    "只卸载扩散模型（DiT），文本编码器与视频/音频 VAE 保持驻留，"
+                    "下一段不用重新加载 VAE。默认关。"
+                    "12GB 等小显存卡勾上可避免 DiT 权重与 VAE 解码抢显存导致的长时间空转；"
+                    "显存充裕的卡不用勾，否则下一段采样要多一次 DiT 加载。"
+                ),
+            },
+        ),
     }
 
 
@@ -220,6 +251,7 @@ def prepare_director_plan(
     semantic_bridge=None,
     refine=None,
     face_refine=None,
+    vsr=None,
 ):
     from ..director.external_groups import (
         build_plan_from_external_groups,
@@ -265,6 +297,7 @@ def prepare_director_plan(
         plan = _attach_semantic_bridge(plan, semantic_bridge)
         plan = _attach_refine(plan, refine)
         plan = _attach_face_refine(plan, face_refine)
+        plan = _attach_vsr(plan, vsr)
         log.info(
             "MiniMax H3 Director: external %s groups × %d (task=%s) | %s",
             family,
@@ -294,6 +327,7 @@ def prepare_director_plan(
     plan = _attach_semantic_bridge(plan, semantic_bridge)
     plan = _attach_refine(plan, refine)
     plan = _attach_face_refine(plan, face_refine)
+    plan = _attach_vsr(plan, vsr)
     log.info(plan_summary(plan).replace("\n", " | "))
     return plan
 
@@ -327,6 +361,13 @@ def _attach_face_refine(plan, face_refine):
     from ..director.face_refine.pack import normalize_face_refine_pack
 
     plan.face_refine = normalize_face_refine_pack(face_refine)
+    return plan
+
+
+def _attach_vsr(plan, vsr):
+    from ..director.relay_vsr.pack import normalize_relay_vsr_pack
+
+    plan.vsr = normalize_relay_vsr_pack(vsr)
     return plan
 
 
@@ -422,7 +463,7 @@ def _layout_image_batches(
     if getattr(plan, "continuity_enabled", False) and getattr(plan, "continuity_keep_tail", True):
         combined = combined.cpu().float()
     else:
-        combined = pad_or_trim_frames(combined, getattr(plan, "actual_export_frames", plan.total_frames)).cpu().float()
+        combined = pad_or_trim_frames(combined, plan.total_frames).cpu().float()
     return [combined], int(combined.shape[0])
 
 
@@ -442,17 +483,6 @@ def finalize_director_outputs(
     export_pre_face_refine: bool = False,
     block_final_images: bool = False,
 ):
-    if segment_frame_counts is not None:
-        plan.actual_export_frames = sum(segment_frame_counts)
-    if plan.export_mode == "stream":
-        from comfy_api.input_impl import VideoFromFile
-        outputs = getattr(plan, "stream_outputs", {})
-        # During first-pass confirmation, the file is available for review only.
-        path = outputs.get("final") or outputs.get("fallback") or outputs.get("pre")
-        video = VideoFromFile(path) if path and not block_final_images else ExecutionBlocker(None)
-        blocked = ExecutionBlocker(None)
-        return (blocked, blocked, float(plan.frame_rate), sum(segment_frame_counts or []),
-                blocked, report, blocked, blocked, video, path or "")
     is_batch = is_prompt_batch_timeline(plan.raw, plan.global_task_key)
     export_segments = plan.export_mode == "segments"
     video_batch = is_video_batch_task_key(plan.global_task_key)
@@ -579,8 +609,6 @@ def finalize_director_outputs(
                 ] or pre_face_out[-1:]
             if segment_audios:
                 segment_audios = [segment_audios[i] for i in keep if i < len(segment_audios)]
-            if getattr(plan, "export_segments", None):
-                plan.export_segments = [plan.export_segments[i] for i in keep]
             if segment_frame_counts:
                 segment_frame_counts = [
                     segment_frame_counts[i] for i in keep if i < len(segment_frame_counts)
@@ -599,7 +627,7 @@ def finalize_director_outputs(
         export_segments=split_for_audio,
         output_frame_end=audio_frame_end,
         segment_audios=segment_audios if use_generated else None,
-        segment_frame_counts=segment_frame_counts,
+        segment_frame_counts=segment_frame_counts if use_generated else None,
         audio_mode=audio_mode,
     )
     report = report + source_audio_report_note(
@@ -677,12 +705,6 @@ def finalize_director_outputs(
             "\n\nimages_pre_refine: same as images (Refine node not connected)."
         )
 
-    warnings = getattr(plan, "validation_warnings", [])
-    for warning in warnings:
-        if warning not in report:
-            report += "\n" + warning
-    report = report + "\n\n有问题联系作者：AI搅拌手  QQ交流群：551482703"
-
     fps_out = float(plan.frame_rate or 24.0)
     if block_final_images:
         report = report + (
@@ -690,4 +712,4 @@ def finalize_director_outputs(
             "请从 images_pre_refine 查看或保存一采；再次 Queue 完成二采后 images 才会输出。"
         )
         images_out = ExecutionBlocker(None)
-    return images_out, audio_out, fps_out, frame_count, source_images_out, report, pre_refine_out, pre_face_out, ExecutionBlocker(None), ""
+    return images_out, audio_out, fps_out, frame_count, source_images_out, report, pre_refine_out, pre_face_out

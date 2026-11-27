@@ -559,25 +559,6 @@ function sortDiffKeys(keys) {
     });
 }
 
-function modelChainForStatus(owner, inputName) {
-    const graph = owner?.graph ?? app.graph ?? app.canvas?.graph;
-    const records = [], seen = new Set();
-    let input = owner?.inputs?.find((item) => item.name === inputName);
-    while (input?.link != null) {
-        const link = graph?.links?.[input.link] ?? graph?._links?.[input.link];
-        const upstream = graph?.getNodeById?.(link?.origin_id);
-        if (!upstream || seen.has(upstream.id)) break;
-        seen.add(upstream.id);
-        for (const key of ["unet_name", "ckpt_name", "lora_name"]) {
-            const name = widgetValue(widgetByName(upstream, key));
-            if (typeof name === "string") records.push({kind: key, name,
-                strength: Number(widgetValue(widgetByName(upstream, "strength_model")) ?? 1)});
-        }
-        input = upstream.inputs?.find((item) => item.name === "model");
-    }
-    return records;
-}
-
 function cacheStatusPayload(director, refine) {
     try {
         director?._minimaxEditor?._writeTimelineWidget?.();
@@ -586,8 +567,9 @@ function cacheStatusPayload(director, refine) {
     }
     return {
         node_id: String(director.id),
-        model_chain: modelChainForStatus(director, "model"),
-        refine_model_chain: modelChainForStatus(refine, "refine_model"),
+        // 缓存目录名：导演台「缓存文件夹名」留空时后端回退节点 id。这里必须和
+        // 执行层用同一份取值，否则状态面板会去看另一个目录。
+        cache_name: String(directorValue(director, "cache_name", "")),
         // Keep the graph-wired external-group witness current: the status route
         // runs on the backend where i2v_groups / r2v_groups links are invisible.
         timeline_data: injectExternalGroupsWitness(
@@ -822,7 +804,11 @@ async function clearSegmentCache(node) {
         const response = await api.fetchApi("/minimax/director/clear_segment_cache", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ node_id: String(director.id), kind: "all" }),
+            body: JSON.stringify({
+                node_id: String(director.id),
+                cache_name: String(directorValue(director, "cache_name", "")),
+                kind: "all",
+            }),
         });
         const data = await response.json();
         if (!response.ok || data?.error) {

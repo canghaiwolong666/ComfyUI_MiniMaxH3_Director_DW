@@ -13,13 +13,7 @@ dynamic = ["dependencies"]
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}
 
-[project.urls]
-Repository = "https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director"
-Documentation = "https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director#readme"
-"Bug Tracker" = "https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director/issues"
-
 [tool.comfy]
-PublisherId = "aimixer"
-DisplayName = "MiniMax H3 Director"
+DisplayName = "LinG MiniMax H3 Director"
 Icon = ""
 requires-comfyui = ">=0.30.0"

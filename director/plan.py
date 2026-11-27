@@ -24,6 +24,7 @@ from ..lib.ref_images import MAX_REFERENCE_IMAGES, REF_IMAGE_KEY_PREFIX
 from ..lib.ref_videos import MAX_REFERENCE_VIDEOS, ref_videos_dict
 from ..lib.image_prep import assert_minimax_canvas, resolve_output_dimensions
 from ..lib.task_prompts import get_task_prompt_spec, resolve_task_key
+from .segment_loras import normalize_lora_rows
 from ..lib.video_io import (
     load_reference_video_clip,
     logical_frame_count,
@@ -245,7 +246,8 @@ class SegmentPlan:
     continuity_from_prev: bool = True
     # match | 1024 | 1280 | 1536 | max. Official node only sees match | max.
     ref_image_size: str = "match"
-    cache_id: str = ""
+    # Per-segment LoRA stack: [{name, strength, active}]. Empty = the node's model.
+    loras: list = field(default_factory=list)
 
     @property
     def frame_count(self) -> int:
@@ -277,7 +279,7 @@ class DirectorPlan:
     raw: dict
     source_total_frames: int = 0
     export_max_frames: int = 0
-    export_mode: str = "all"  # "all" | "segments" | "stream"
+    export_mode: str = "all"  # "all" | "segments"
     # Pixel-frame cache codec. "raw" = uint8 .pt; "ffv1" = lossless mkv.
     cache_frames_codec: str = "raw"
     run_indices: frozenset[int] | None = None  # None = run all segments
@@ -296,6 +298,7 @@ class DirectorPlan:
     selflift: dict | None = None
     semantic_bridge: dict | None = None
     face_refine: dict | None = None
+    vsr: dict | None = None
     # Sampling knobs stamped at execute time (first-pass cache fingerprint).
     sample_seed: int = 0
     sample_cfg: float = 1.0
@@ -667,8 +670,6 @@ def _resolve_export_total(timeline: dict, source_total: int) -> int:
 
 def _resolve_export_mode(output_block: dict) -> str:
     mode = str(output_block.get("exportMode") or output_block.get("export_mode") or "all").lower()
-    if mode == "stream":
-        return "stream"
     if mode in ("segments", "segment", "per_segment", "by_segment"):
         return "segments"
     return "all"
@@ -902,6 +903,10 @@ def build_director_plan(
             )
             seg_ref_video = dict(seg_data.get("referenceVideo") or seg_data.get("reference_video") or {})
 
+        # Global edit mode has no per-segment cards, so a global stack applies to every segment.
+        seg_loras = normalize_lora_rows(
+            global_block.get("loras") if use_global else seg_data.get("loras")
+        )
         seg_task_key = resolve_task_key(seg_task)
         seg_refs = segment_refs_for_context(seg_task_key, seg_refs)
         seg_ref_audios = segment_ref_audios_for_context(seg_task_key, seg_ref_audios)
@@ -910,7 +915,6 @@ def build_director_plan(
         segments.append(
             SegmentPlan(
                 index=idx,
-                cache_id=str(seg_data.get("id") or ""),
                 start_frame=start,
                 end_frame=end,
                 prompt=seg_prompt,
@@ -921,6 +925,7 @@ def build_director_plan(
                 ref_audios=seg_ref_audios,
                 reference_video_meta=seg_ref_video,
                 reference_video_start_frame=ref_start,
+                loras=seg_loras,
             )
         )
 
@@ -1118,6 +1123,14 @@ def plan_summary(plan: DirectorPlan) -> str:
             face_line = None
         if face_line:
             lines.append(face_line)
+        try:
+            from .relay_vsr.pack import relay_vsr_report_line
+
+            vsr_line = relay_vsr_report_line(plan)
+        except Exception:
+            vsr_line = None
+        if vsr_line:
+            lines.append(vsr_line)
         if plan.continuity_enabled:
             pinned = [
                 seg.index + 1
@@ -1233,6 +1246,14 @@ def plan_summary(plan: DirectorPlan) -> str:
         face_line = None
     if face_line:
         lines.append(face_line)
+    try:
+        from .relay_vsr.pack import relay_vsr_report_line
+
+        vsr_line = relay_vsr_report_line(plan)
+    except Exception:
+        vsr_line = None
+    if vsr_line:
+        lines.append(vsr_line)
     if plan.run_indices is not None:
         selected = sorted(plan.run_indices)
         skipped = [i + 1 for i in range(plan.segment_count) if i not in plan.run_indices]

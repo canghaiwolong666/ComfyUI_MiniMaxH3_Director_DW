@@ -1764,33 +1764,25 @@ def concat_continuous_chunks(
     Generation settling burn-in handles flash/pulse. Concat RGB morphs are OFF
     (00035: body0/hold→pop caused 拖影 and stutter pulses).
     """
+    del segments
     if not chunks:
         raise ValueError("concat_continuous_chunks: no chunks")
     if not getattr(plan, "continuity_enabled", False) or len(chunks) < 2:
         return cat_frames_variable_size(chunks)
     fixed: list[torch.Tensor] = [chunks[0]]
     for i in range(1, len(chunks)):
-        left, body = fix_continuity_pair(fixed[-1], chunks[i], segments[i - 1], segments[i], plan)
+        left = _unfreeze_held_tail(fixed[-1])
+        if CONTINUITY_HOLD_POP_ON_TAIL:
+            left = _break_hold_pop_window(left, from_end=True)
+        body = _break_hold_pop_window(chunks[i], from_end=False)
+        if float(CONTINUITY_SPIKE_WEIGHT) > 0:
+            body = _ease_opening_spikes(body)
+        body = _soften_body0_toward_prev(body, left)
+        body = _additive_opening_luma(body, left)
+        left, body = _micro_seam_bridge(left, body)
         fixed[-1] = left
         fixed.append(body)
     return cat_frames_variable_size(fixed)
-
-
-def fix_continuity_pair(left, body, previous, segment, plan):
-    """Shared seam policy for IMAGE concat and bounded-memory file export."""
-    if (not getattr(plan, "continuity_enabled", False)
-            or not getattr(segment, "continuity_from_prev", True)
-            or segment.index != previous.index + 1):
-        return left, body
-    left = _unfreeze_held_tail(left)
-    if CONTINUITY_HOLD_POP_ON_TAIL:
-        left = _break_hold_pop_window(left, from_end=True)
-    body = _break_hold_pop_window(body, from_end=False)
-    if float(CONTINUITY_SPIKE_WEIGHT) > 0:
-        body = _ease_opening_spikes(body)
-    body = _soften_body0_toward_prev(body, left)
-    body = _additive_opening_luma(body, left)
-    return _micro_seam_bridge(left, body)
 
 
 def apply_cached_segment_continuity(

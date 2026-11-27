@@ -526,6 +526,14 @@ async def minimax_first_pass_cache_status(request):
     if not re.fullmatch(r"\d+", node_id):
         return web.Response(status=400, text="Invalid Director node id.")
 
+    # Same key the executor uses: <cache_name>_<node_id> when 缓存文件夹名 is
+    # filled, node id otherwise. Never trust the raw string as a path segment.
+    from .segment_cache import resolve_segment_cache_key
+
+    cache_key = resolve_segment_cache_key(body.get("cache_name"), node_id)
+    if not cache_key:
+        return web.Response(status=400, text="Invalid segment cache name.")
+
     timeline_data = body.get("timeline_data") or ""
     if isinstance(timeline_data, dict):
         timeline_data = json.dumps(timeline_data, ensure_ascii=False)
@@ -544,9 +552,6 @@ async def minimax_first_pass_cache_status(request):
             height=int(body.get("height") or 480),
             ref_max_size=int(body.get("ref_max_size") or 864),
         )
-        from .model_validation import model_identity
-        plan.model_identity = model_identity(body.get("model_chain"))
-        plan.refine_model_identity = model_identity(body.get("refine_model_chain")) or plan.model_identity
         plan.sample_seed = int(body.get("seed") or 0)
         plan.sample_cfg = float(body.get("cfg") or 1.0)
         plan.sample_steps = int(body.get("steps") or 25)
@@ -572,7 +577,7 @@ async def minimax_first_pass_cache_status(request):
         if witness:
             plan.external_groups_witness = witness
         return web.json_response(
-            inspect_first_pass_cache(node_id, plan, external_groups=witness)
+            inspect_first_pass_cache(cache_key, plan, external_groups=witness)
         )
     except Exception as exc:
         log.warning("MiniMax H3 Director first-pass cache inspection failed: %s", exc)
@@ -598,9 +603,13 @@ async def minimax_clear_segment_cache(request):
         return web.Response(status=400, text="kind must be first_pass, final or all.")
 
     try:
-        from .segment_cache import clear_segment_cache
+        from .segment_cache import clear_segment_cache, resolve_segment_cache_key
 
-        removed = clear_segment_cache(node_id, kind=kind)
+        cache_key = resolve_segment_cache_key(body.get("cache_name"), node_id)
+        if not cache_key:
+            return web.Response(status=400, text="Invalid segment cache name.")
+
+        removed = clear_segment_cache(cache_key, kind=kind)
         return web.json_response({"removed": removed, "kind": kind})
     except Exception as exc:
         log.warning("MiniMax H3 Director clear segment cache failed: %s", exc)
@@ -664,6 +673,10 @@ def register_routes() -> bool:
     _register_route(routes, "POST", "/minimax/director/export_pack", minimax_export_pack)
     _register_route(routes, "GET", "/minimax/director/download_pack", minimax_download_pack)
     _register_route(routes, "POST", "/minimax/director/import_pack", minimax_import_pack)
+    from .lora_previews import minimax_lora_preview, minimax_lora_previews
+
+    _register_route(routes, "GET", "/minimax/director/lora_previews", minimax_lora_previews)
+    _register_route(routes, "GET", "/minimax/director/lora_preview", minimax_lora_preview)
     _ROUTES_REGISTERED = True
     log.info("MiniMax H3 Director HTTP routes registered")
     return True

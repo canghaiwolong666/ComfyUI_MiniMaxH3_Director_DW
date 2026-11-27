@@ -1,4 +1,4 @@
-# MiniMax H3 Director — 示例工作流
+# LinG MiniMax H3 Director — 示例工作流
 
 拖入 ComfyUI 画布即可使用。需已安装本插件，且 ComfyUI 主干含 MiniMax H3（v0.30.0+）。
 
@@ -17,8 +17,8 @@
 
 | 用途 | 文件名 | 目录 |
 |------|--------|------|
-| UNET (t2v/i2v/fl2v) | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` | `models/diffusion_models/` |
-| UNET (r2v / v2v / rv2v) | `minimax_h3_ref2va_pruned_int8_convrot.safetensors` | `models/diffusion_models/` |
+| UNET (t2v/i2v/fl2v) | `minimax_h3_fl2va_pruned_bf16.safetensors` | `models/diffusion_models/` |
+| UNET (r2v / v2v / rv2v) | `minimax_h3_ref2va_pruned_bf16.safetensors` | `models/diffusion_models/` |
 | CLIP | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | `models/text_encoders/` |
 | Video VAE | `minimax_h3_video_vae_fp16.safetensors` | `models/vae/` |
 | Audio VAE | `minimax_h3_audio_vae_fp32.safetensors` | `models/vae/` |
@@ -47,10 +47,3 @@ Refine 示例另把 `images_pre_refine` 接到第二路 `CreateVideo` / `SaveVid
 - 可选接 `refine_model`（二采 UNET）；不接则用导演台主模型
 - `upscale` 默认 `h3_latent`：在 Refine 节点 `upscale_method` 下方下拉选 3D 权重（`mode=latent_upscale` 时同样出现）。权重放 `ComfyUI/models/latent_upscale_models/`。`lanczos` 可另接 `upscale_model`（RealESRGAN 等），不接则纯插值；也可改 `nvidia_rtx_vsr`
 - fl2v 默认跳过二采；关掉 `skip_fl2v` 才会采首尾帧镜头
-
-
-## 本地修复版
-
-新增 `minimax_h3_director_r2v_流式合片.json`：`stream_video` 直接连接 SaveVideo，避免整片 IMAGE 累计内存。详见 [修复与验证记录](../FIXES_AND_VALIDATION.md)。
-
-二采加速示例：一采 Ref2VA + Ref2V Turbo 4 步；二采为不带 Turbo 的 Ref2VA。加速示例保留 KJNodes 的 `PathchSageAttentionKJ` 外部依赖，基础示例与流式示例不需要该节点。

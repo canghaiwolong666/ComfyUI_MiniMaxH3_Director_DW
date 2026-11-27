@@ -1,6 +1,6 @@
-# ComfyUI MiniMax H3 Director
+# LinG MiniMax H3 Director
 
-基于 **ComfyUI 官方 MiniMax-H3** 的多段音视频导演台插件。仓库地址：[AIMixer/ComfyUI_MiniMaxH3_Director](https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director)
+基于 **ComfyUI 官方 MiniMax-H3** 的多段音视频导演台插件。
 
 **English** → [README_EN.md](README_EN.md)
 
@@ -35,6 +35,11 @@
 
 **输入：** `model` → `video_vae` → `audio_vae` → `clip`  
 **可选：** `i2v_groups`（Image to Video 多组）/ `r2v_groups`（Reference to Video 多组）/ `semantic_bridge`（`MiniMax H3 Director Semantic Bridge`）/ `selflift`（`MiniMax H3 Director SelfLift`）/ `refine`（`MiniMax H3 Director Refine`）
+
+> **缓存文件夹名（`cache_name`，面板「性能」组最下方）**：分段缓存的目录名。
+> 填了就落到 `output/minimax_seg_cache/<名字>_<节点id>/`，**留空则只有节点 id**（旧行为不变）。
+> 同一个名字配上不同节点 id 会分开。复制工作流后节点 id 通常还是原来的，名字也相同就会继续共用一个目录，要隔开就改名字。
+> 名字会自动过滤 `/ \ : * ? " < > |` 与 Windows 保留名（`CON`/`NUL`…），最长 64 字符。
 
 **输出：** `images` → `audio` → `fps` → `frame_count` → `source_images` → `report` → `images_pre_refine`
 
@@ -80,33 +85,15 @@ Refine 的 `nvidia_rtx_vsr` 另需 NVIDIA GPU，可 `pip install nvidia-vfx --ex
 
 ## 安装
 
-### 方法一：手动安装（标准方式）
+将 `ComfyUI_MiniMaxH3_Director` 目录放入 `ComfyUI/custom_nodes/`。使用 ComfyUI 的 Python 环境安装依赖，然后重启 ComfyUI。
 
 ```bash
-cd ComfyUI/custom_nodes
-git clone https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director.git
-
-pip install -r ComfyUI_MiniMaxH3_Director/requirements.txt
+python -m pip install -r ComfyUI/custom_nodes/ComfyUI_MiniMaxH3_Director/requirements.txt
 ```
-
-重启 ComfyUI。
-
-### 方法二：ComfyUI Manager
-
-1. 打开 **ComfyUI Manager**
-2. 选择 **Install via Git URL**
-3. 填入 `https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director.git` 并安装
-4. 重启 ComfyUI
 
 ## 模型与工作流下载
 
-完整资源包（**MiniMax H3 模型权重** + **示例 JSON 工作流**）见：
-
-**[Comfyit 搅拌站 · 文章 506：MiniMax H3 模型和工作流](https://comfyit.cn/article/506)**
-
-下载后将 `models/` 合并到 `ComfyUI/models/`，JSON 工作流拖入 ComfyUI 即可。
-
-也可参考：
+示例工作流位于 `example_workflows/`。将模型权重放入 `ComfyUI/models/` 下对应的目录。
 
 - **Hugging Face：** [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3)
 - **ComfyUI 文档：** [MiniMax H3 工作流示例](https://docs.comfy.org/zh/tutorials/video/minimax/minimax-h3)
@@ -137,10 +124,8 @@ pip install -r ComfyUI_MiniMaxH3_Director/requirements.txt
 ## 快速开始
 
 1. 确认 ComfyUI ≥ **0.30.0**，已能加载官方 MiniMax H3 节点
-2. 从 [文章 506](https://comfyit.cn/article/506) 或本仓库 `example_workflows/` 加载示例
+2. 从 `example_workflows/` 加载示例。
 3. 连接 UNET / CLIP / video_vae / audio_vae，在导演台 UI 内编辑时间轴与提示词后 Queue
-
-**视频教程：** [B 站合集 · 插件使用教程](https://space.bilibili.com/1997403556/lists/8357740)
 
 ### 默认采样参数
 
@@ -194,35 +179,9 @@ pip install -r ComfyUI_MiniMaxH3_Director/requirements.txt
 4. 导演台 `task_type` 与口一致（t2v/i2v/fl2v ↔ `i2v_groups`；r2v ↔ `r2v_groups`）；**不要两口同时连接**
 5. 连接后执行以图中接线为准（外部优先）；UI 卡片变淡，仍可用「选择运行」按组序勾选
 
-## 配套生态 · [Comfyit 搅拌站](https://comfyit.cn/)
-
-[Comfyit](https://comfyit.cn/) 提供环境、模型、工作流与教程配套：
-
-| 栏目 | 链接 |
-|------|------|
-| 模型 / 工作流包 | [comfyit.cn/article/506](https://comfyit.cn/article/506) |
-| 官方 MiniMax H3 文档 | [docs.comfy.org · MiniMax H3](https://docs.comfy.org/zh/tutorials/video/minimax/minimax-h3) |
-| 插件视频教程 | [B 站合集](https://space.bilibili.com/1997403556/lists/8357740) |
-| 产品中心 | [comfyit.cn/products](https://comfyit.cn/products) |
-| 插件广场 | [comfyit.cn/plugins](https://comfyit.cn/plugins) |
-| 模型广场 | [comfyit.cn/resources/models](https://comfyit.cn/resources/models) |
-| 工作流广场 | [comfyit.cn/workflows](https://comfyit.cn/workflows) |
-
-## 作者与交流
-
-| | |
-|---|---|
-| **维护者** | [AI搅拌手 / AIMixer](https://github.com/AIMixer) |
-| **本仓库** | [github.com/AIMixer/ComfyUI_MiniMaxH3_Director](https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director) |
-| **姊妹插件** | [ComfyUI_Bernini_Director](https://github.com/AIMixer/ComfyUI_Bernini_Director) |
-| **作者 QQ** | **3697688140** |
-| **B 站** | [space.bilibili.com/1997403556](https://space.bilibili.com/1997403556) |
-| **插件教程** | [B 站合集 · 使用教程](https://space.bilibili.com/1997403556/lists/8357740) |
-| **QQ 交流群** | **551482703** · **425064221** · **559826331** |
-| **Comfyit 搅拌站** | [comfyit.cn](https://comfyit.cn/) |
-
 ## 致谢
 
+- 原导演台插件作者为 AI搅拌手。LinG 版更新了显示名称和示例工作流。
 - [Comfy-Org / ComfyUI](https://github.com/Comfy-Org/ComfyUI) — 官方 MiniMax H3 支持
 - [MiniMax-AI](https://github.com/MiniMax-AI) — MiniMax H3 模型
 - [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) — 权重与文档

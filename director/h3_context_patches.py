@@ -3,7 +3,7 @@
 Enables interior keyframe time coordinates and keyframe+reference payload
 coexistence so the Director can pin a previous segment's tail into the next
 segment. Behavior is inspired by community Motion Context work; this module is
-an original Apache-2.0 implementation for AIMixer/ComfyUI_MiniMaxH3_Director.
+an original Apache-2.0 implementation for the MiniMax H3 Director plugin.
 
 Does not copy third-party GPL sources. Refuses to stack on foreign H3 layout /
 payload wrappers (including standalone Motion Context packs).

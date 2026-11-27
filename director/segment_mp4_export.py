@@ -3,7 +3,7 @@
 Best-effort: encode failures must never abort generation. Each run uses a
 timestamp folder: ``output/minimax_seg_export/<YYYYMMDD_HHMMSS>/``.
 
-Files:
+Files (XXXX starts at 0001):
   ``seg_XXXX.mp4`` — final clip (last refine pass / no Refine; FaceRefine stitch if wired)
   ``seg_XXXX_pre.mp4`` — first pass (一采), only when Refine ran
   ``seg_XXXX_pN.mp4`` — refine pass N (分段导出且次数>1)
@@ -35,7 +35,7 @@ def new_segment_mp4_run_dir(plan: DirectorPlan) -> Path | None:
 
     Returns None when not in segments mode or the output dir is unavailable.
     """
-    if getattr(plan, "export_mode", "all") not in {"segments", "stream"}:
+    if getattr(plan, "export_mode", "all") != "segments":
         return None
     try:
         base = Path(folder_paths.get_output_directory()) / "minimax_seg_export"
@@ -62,8 +62,15 @@ def _safe_mp4_suffix(suffix: str) -> str:
 
 
 def segment_mp4_path(run_dir: Path, seg: SegmentPlan, *, suffix: str = "") -> Path:
+    """``seg_0001.mp4`` — numbered from 1 by timeline index, like「素材组 N」.
+
+    ``seg.index`` is 0-based; the file name and the logs/UI use the 1-based
+    position so group 1 on screen is ``seg_0001.mp4`` on disk. Numbering still
+    follows the timeline index (not the run order), so a partial run keeps each
+    clip's own group number.
+    """
     tag = f"_{_safe_mp4_suffix(suffix)}" if _safe_mp4_suffix(suffix) else ""
-    return Path(run_dir) / f"seg_{int(seg.index):04d}{tag}.mp4"
+    return Path(run_dir) / f"seg_{int(seg.index) + 1:04d}{tag}.mp4"
 
 
 def mp4_export_kind(path: str | None) -> str:
@@ -114,7 +121,7 @@ def maybe_export_segment_mp4(
 
     Returns the absolute path string on success, otherwise None.
     """
-    if run_dir is None or getattr(plan, "export_mode", "all") not in {"segments", "stream"}:
+    if run_dir is None or getattr(plan, "export_mode", "all") != "segments":
         return None
     task = str(getattr(seg, "task_key", "") or getattr(plan, "global_task_key", "") or "")
     if task not in VIDEO_EXPORT_TASKS:
@@ -122,13 +129,7 @@ def maybe_export_segment_mp4(
     if not isinstance(frames, torch.Tensor) or frames.ndim != 4 or int(frames.shape[0]) <= 0:
         return None
 
-    stream = getattr(plan, "stream_export", None)
-    if stream is not None:
-        stream.put(seg, frames, audio_dict, suffix)
-        return None
-    stage = getattr(plan, "segment_status", {}).get(seg.index, {}).get("stage", "")
-    export_suffix = "fallback" if not suffix and stage.endswith("failed") else suffix
-    dest = segment_mp4_path(run_dir, seg, suffix=export_suffix)
+    dest = segment_mp4_path(run_dir, seg, suffix=suffix)
 
     try:
         from ..lib.video_export import write_frames_to_mp4
@@ -202,7 +203,7 @@ def copy_segment_mp4_suffix(
     dest_suffix: str,
 ) -> str | None:
     """Copy ``seg_XXXX.mp4`` to ``seg_XXXX_<suffix>.mp4``. Never raises."""
-    if run_dir is None or getattr(plan, "export_mode", "all") not in {"segments", "stream"}:
+    if run_dir is None or getattr(plan, "export_mode", "all") != "segments":
         return None
     tag = _safe_mp4_suffix(dest_suffix)
     if not tag:

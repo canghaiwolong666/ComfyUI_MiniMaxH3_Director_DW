@@ -28,7 +28,6 @@ from ..lib.frames_ffv1 import FRAMES_SUFFIX, decode_frames_ffv1, encode_frames_f
 from .h3_latent_continue import CONTINUE_PIPELINE_ID, clamp_seam_min_mask
 from .h3_motion_context import CONTINUITY_PIPELINE_ID, trim_context_prefix, trim_export_tail
 from .plan import DirectorPlan, SegmentPlan, resolve_ref_image_size
-from .segment_identity import cache_slot, segment_identity
 
 log = logging.getLogger("ComfyUI-MiniMaxH3-Director.director.cache")
 
@@ -50,9 +49,6 @@ EXTERNAL_SEGMENT_FP_KEY = "external_group"
 # compares only the remaining keys plus the wiring witness.
 GROUP_DERIVED_FP_KEYS = frozenset(
     {
-        "segment_id",
-        "frames",
-        "predecessor",
         "index",
         "start",
         "end",
@@ -112,6 +108,20 @@ def source_video_identity(plan: DirectorPlan) -> list[str]:
     return tokens
 
 
+def source_identity_changed(stored: Any, expected: dict[str, Any]) -> bool:
+    """True when the current plan has a source video that does not match cache meta.
+
+    Gen timelines (no source clips) never count as a source change, so stale
+    fill/continuity still work after pipeline-only fingerprint churn.
+    """
+    exp = expected.get(SOURCE_VIDEO_FP_KEY) or []
+    if not exp:
+        return False
+    if not isinstance(stored, dict) or SOURCE_VIDEO_FP_KEY not in stored:
+        return True
+    return stored.get(SOURCE_VIDEO_FP_KEY) != exp
+
+
 def _reject_source_stale(
     stored: Any,
     expected: dict[str, Any],
@@ -119,23 +129,111 @@ def _reject_source_stale(
     seg_index: int,
     quiet: bool = False,
 ) -> bool:
-    # A changed seed alone is expected when re-running selected shots. Changes
-    # to prompts, references, model, conditioning or refine settings are not.
-    ignored = {"seed", "kind"}
-    changed = not isinstance(stored, dict) or any(
-        stored.get(key) != value for key, value in expected.items() if key not in ignored
-    )
-    if changed and not quiet:
-        log.info("Segment %d cache inputs changed; ignoring stale render.", seg_index + 1)
-    return changed
+    if not source_identity_changed(stored, expected):
+        return False
+    if not quiet:
+        log.info(
+            "Segment %d cache is from a different source video; ignoring stale render.",
+            seg_index + 1,
+        )
+    return True
+
+
+CACHE_ROOT_DIRNAME = "minimax_seg_cache"
+MAX_CACHE_NAME_LEN = 64
+
+# Characters Windows forbids in a path segment, plus control chars.
+_INVALID_DIR_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+# Device names Windows reserves (case-insensitive, with or without extension).
+_RESERVED_DIR_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def normalize_cache_name(raw: Any) -> str:
+    """Turn a user-supplied cache name into a safe single path segment.
+
+    Empty / whitespace-only / all-illegal input returns "" so callers fall back
+    to the node id (legacy behaviour). Never raises.
+    """
+    try:
+        text = str(raw or "").strip()
+    except Exception:
+        return ""
+    if not text:
+        return ""
+    # Collapse runs of illegal chars / whitespace / dots into one underscore so
+    # ".." and "..." cannot survive as a path traversal fragment.
+    text = _INVALID_DIR_CHARS_RE.sub("_", text)
+    text = re.sub(r"[\s._]+", "_", text)
+    text = text.strip("_")
+    if not text:
+        return ""
+    stem = text.split(".")[0].upper()
+    if stem in _RESERVED_DIR_NAMES:
+        text = f"_{text}"
+    return text[:MAX_CACHE_NAME_LEN]
+
+
+def resolve_segment_cache_key(cache_name: Any, node_id: Any) -> str:
+    """Disk cache directory name.
+
+    Empty ``cache_name`` keeps the legacy directory ``<node_id>``.
+    A usable name becomes ``<name>_<node_id>``: the same label on two Director
+    nodes stays split by node id. A copied workflow still shares the folder when
+    both the name and the node id match. Missing node id falls back to the name
+    alone so a cache can still be addressed.
+    """
+    try:
+        node = str(node_id or "").strip()
+    except Exception:
+        node = ""
+    name = normalize_cache_name(cache_name)
+    if name and node:
+        return f"{name}_{node}"
+    return node or name
+
+
+def _sanitize_dir_token(token: Any) -> str:
+    """Last-ditch guard for cache keys coming in from HTTP bodies.
+
+    Returns "" for anything that could escape (or blank) the cache root — the
+    caller must then refuse to touch disk rather than fall back to the root
+    directory itself.
+    """
+    text = str(token or "").strip()
+    if not text or "/" in text or "\\" in text or text in {".", ".."}:
+        return ""
+    # Control chars / Windows-forbidden chars would make a bogus directory name.
+    if _INVALID_DIR_CHARS_RE.search(text):
+        return ""
+    return text
+
+
+def _cache_dir(key: Any) -> Path:
+    """Absolute cache directory for one key. Raises ValueError on a blank/unsafe key."""
+    token = _sanitize_dir_token(key)
+    if not token:
+        raise ValueError(f"unsafe or empty segment cache key: {key!r}")
+    return Path(folder_paths.get_output_directory()) / CACHE_ROOT_DIRNAME / token
+
+
+def _cache_dir_or_none(key: Any) -> Path | None:
+    """Read-only variant: None instead of raising, so callers skip disk access."""
+    try:
+        return _cache_dir(key)
+    except ValueError:
+        return None
 
 
 def _cache_root(node_id: str) -> Path | None:
     try:
-        root = Path(folder_paths.get_output_directory()) / "minimax_seg_cache" / str(node_id)
+        root = _cache_dir(node_id)
         root.mkdir(parents=True, exist_ok=True)
         return root
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         log.warning("Segment cache dir unavailable (%s); cache disabled for this run.", exc)
         return None
 
@@ -161,37 +259,10 @@ def _ref_audio_file_stamp(audio: Any, fallback_index: int) -> str:
     return f"aud{index}:{name}:{stamp}"
 
 
-def _media_stamp(name):
-    name = str(name or "")
-    if not name:
-        return ""
-    try:
-        path = Path(folder_paths.get_input_directory()) / name
-        stat = path.stat()
-        return f"{name}:{stat.st_size}:{stat.st_mtime_ns}"
-    except OSError:
-        return name
-
-
-def _image_ref_identity(ref):
-    name = getattr(ref, "image_file", "")
-    if name:
-        return _media_stamp(name)
-    tensor = getattr(ref, "tensor", None)
-    if isinstance(tensor, torch.Tensor):
-        import hashlib
-        digest = hashlib.sha256()
-        digest.update(str(tuple(tensor.shape)).encode())
-        for part in tensor.split(1):
-            digest.update(part.detach().cpu().float().contiguous().numpy().tobytes())
-        return "tensor:" + digest.hexdigest()
-    return ""
-
-
 def _segment_identity_fingerprint(seg: SegmentPlan, plan: DirectorPlan) -> dict[str, Any]:
     """Identity that affects first-pass sampling (no Refine settings)."""
     ref_files = sorted(
-        f"img{ref.index}:{_image_ref_identity(ref)}"
+        f"img{ref.index}:{(getattr(ref, 'image_file', '') or '')}"
         for ref in seg.refs
     )
     ref_audio_files = sorted(
@@ -199,7 +270,7 @@ def _segment_identity_fingerprint(seg: SegmentPlan, plan: DirectorPlan) -> dict[
         for i, a in enumerate(getattr(seg, "ref_audios", None) or [])
     )
     ref_video_files = sorted(
-        f"vid{getattr(v, 'index', i)}:{_media_stamp(getattr(v, 'video_file', ''))}"
+        f"vid{getattr(v, 'index', i)}:{(getattr(v, 'video_file', '') or '')}"
         for i, v in enumerate(getattr(seg, "ref_videos", None) or [])
     )
     ref_video_file = (
@@ -208,11 +279,9 @@ def _segment_identity_fingerprint(seg: SegmentPlan, plan: DirectorPlan) -> dict[
         or ""
     ).strip()
     payload = {
-        "segment_id": segment_identity(seg, plan),
-        "frames": seg.end_frame - seg.start_frame,
-        "start": seg.start_frame if seg.task_key in {"v2v", "rv2v"} else 0,
-        "end": seg.end_frame if seg.task_key in {"v2v", "rv2v"} else seg.frame_count,
-        "model_identity": getattr(plan, "model_identity", ""),
+        "index": seg.index,
+        "start": seg.start_frame,
+        "end": seg.end_frame,
         "prompt": seg.prompt,
         "negative": seg.negative_prompt,
         "task_key": seg.task_key,
@@ -262,16 +331,7 @@ def _segment_identity_fingerprint(seg: SegmentPlan, plan: DirectorPlan) -> dict[
         if isinstance(groups, list) and 0 <= index < len(groups):
             record = groups[index]
             if isinstance(record, dict):
-                payload[EXTERNAL_SEGMENT_FP_KEY] = {k: v for k, v in record.items() if k != "slot"}
-    if plan.continuity_enabled and seg.continuity_from_prev and seg.index > 0:
-        import hashlib
-        predecessors = [s for s in plan.segments if s.index < seg.index]
-        if predecessors:
-            # Include the predecessor chain only across enabled continuity seams.
-            previous = _segment_identity_fingerprint(predecessors[-1], plan)
-            payload["predecessor"] = hashlib.sha256(
-                json.dumps(previous, sort_keys=True).encode()
-            ).hexdigest()
+                payload[EXTERNAL_SEGMENT_FP_KEY] = record
     return payload
 
 
@@ -309,16 +369,16 @@ def first_pass_cache_fingerprint(seg: SegmentPlan, plan: DirectorPlan) -> dict[s
 
 def segment_cache_fingerprint(seg: SegmentPlan, plan: DirectorPlan) -> dict[str, Any]:
     """Stable identity for a segment — cache invalidates when edit params change."""
-    fp = first_pass_cache_fingerprint(seg, plan)
-    fp.pop("seed", None)  # Unselected shots deliberately retain their rendered seed.
-    fp["kind"] = "final"
-    fp["refine_model_identity"] = getattr(plan, "refine_model_identity", "")
+    fp = _segment_identity_fingerprint(seg, plan)
     from .refine_pack import refine_fingerprint
 
     fp.update(refine_fingerprint(plan))
     from .face_refine.pack import face_refine_fingerprint
 
     fp.update(face_refine_fingerprint(plan))
+    from .relay_vsr.pack import relay_vsr_fingerprint
+
+    fp.update(relay_vsr_fingerprint(plan))
     from .selflift.pack import selflift_fingerprint
 
     fp.update(selflift_fingerprint(plan))
@@ -389,10 +449,7 @@ def _frames_to_disk(tensor: torch.Tensor) -> torch.Tensor:
     x = tensor.detach().cpu()
     if x.dtype == torch.uint8:
         return x.contiguous()
-    out = torch.empty(x.shape, dtype=torch.uint8)
-    for start in range(0, len(x), 8):
-        out[start:start + 8] = x[start:start + 8].float().clamp(0, 1).mul(255).round().to(torch.uint8)
-    return out
+    return x.float().clamp(0, 1).mul(255).round().clamp(0, 255).to(torch.uint8).contiguous()
 
 
 def _frames_from_disk(loaded: Any) -> torch.Tensor | None:
@@ -513,23 +570,23 @@ def save_segment_cache(
     """
     if not node_id:
         return
-    if (getattr(plan, "segment_status", {}).get(seg.index, {}).get("stage")
-            in {"awaiting_confirmation", "refine_failed", "face_refine_failed"}):
-        invalidate_segment_final(node_id, seg, plan)
-        return
     root = _cache_root(node_id)
     if root is None:
         return
     fp = segment_cache_fingerprint(seg, plan)
-    idx = cache_slot(seg, plan)
+    idx = seg.index
     meta_path = root / f"seg_{idx:04d}.meta.json"
     latent_path = root / f"seg_{idx:04d}.av.pt"
     handoff_path = root / f"seg_{idx:04d}.handoff.json"
     audio_path = root / f"seg_{idx:04d}.audio.pt"
     try:
-        _safe_unlink(meta_path)
         payload = _frames_to_disk(tensor)
         _store_segment_frames(root, idx, payload, first_pass=False, plan=plan)
+        text = json.dumps(fp, ensure_ascii=False, sort_keys=True)
+        _write_via_temp(
+            meta_path,
+            lambda p: p.write_text(text, encoding="utf-8"),
+        )
         if av_latent is not None and isinstance(av_latent, dict) and "samples" in av_latent:
             cpu_latent = _av_latent_to_cpu(av_latent)
             _write_via_temp(latent_path, lambda p: torch.save(cpu_latent, p))
@@ -547,14 +604,9 @@ def save_segment_cache(
         elif replace_audio:
             # Fresh sample with no waveform — drop stale audio from an older run.
             _safe_unlink(audio_path)
-        text = json.dumps(fp, ensure_ascii=False, sort_keys=True)
-        _write_via_temp(
-            meta_path,
-            lambda p: p.write_text(text, encoding="utf-8"),
-        )
         log.debug(
             "Cached segment %d for node %s (%d frames%s%s)",
-            seg.index + 1,
+            idx + 1,
             node_id,
             int(tensor.shape[0]),
             ", +av_latent" if av_latent is not None else "",
@@ -566,7 +618,7 @@ def save_segment_cache(
         # Xiangong / similar: RO mount or same-name write → skip cache, keep run alive.
         log.warning(
             "Segment %d cache write skipped (%s). Generation continues without disk cache.",
-            seg.index + 1,
+            idx + 1,
             exc,
         )
         for stray in root.glob(f".seg_{idx:04d}.*"):
@@ -583,8 +635,6 @@ def _fingerprint_diff_keys(stored: Any, expected: dict[str, Any]) -> list[str]:
 def _inspect_drop_keys(plan, *, first_pass: bool = True) -> set[str]:
     """Keys the status panel cannot reconstruct (linked SIGMAS tensors)."""
     drop: set[str] = set()
-    if not getattr(plan, "model_identity", ""):
-        drop.update({"model_identity", "refine_model_identity"})
     if first_pass and getattr(plan, "sample_sigmas_linked", False):
         drop.add("sigmas")
     pack = getattr(plan, "refine", None)
@@ -666,7 +716,7 @@ def load_segment_handoff_meta(
     root = _cache_root(node_id)
     if root is None:
         return None
-    idx = cache_slot(seg, plan)
+    idx = seg.index
     meta_path = root / f"seg_{idx:04d}.meta.json"
     handoff_path = root / f"seg_{idx:04d}.handoff.json"
     if not meta_path.is_file() or not handoff_path.is_file():
@@ -675,7 +725,7 @@ def load_segment_handoff_meta(
         expected = segment_cache_fingerprint(seg, plan)
         stored = json.loads(meta_path.read_text(encoding="utf-8"))
         if stored != expected:
-            if _reject_source_stale(stored, expected, seg_index=seg.index, quiet=True) or not allow_stale:
+            if _reject_source_stale(stored, expected, seg_index=idx, quiet=True) or not allow_stale:
                 return None
         data = json.loads(handoff_path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
@@ -723,17 +773,17 @@ def load_first_pass_av_latent(
     root = _cache_root(node_id)
     if root is None:
         return None
-    idx = cache_slot(seg, plan)
+    idx = seg.index
     meta_path = root / f"seg_{idx:04d}.pre.meta.json"
     latent_path = root / f"seg_{idx:04d}.pre.av.pt"
-    if not latent_path.is_file() or not meta_path.is_file():
+    if not latent_path.is_file():
         return None
     try:
         if meta_path.is_file():
             stored = json.loads(meta_path.read_text(encoding="utf-8"))
             expected = first_pass_cache_fingerprint(seg, plan)
             if stored != expected:
-                if _reject_source_stale(stored, expected, seg_index=seg.index, quiet=True):
+                if _reject_source_stale(stored, expected, seg_index=idx, quiet=True):
                     return None
                 if not allow_stale:
                     return None
@@ -742,7 +792,7 @@ def load_first_pass_av_latent(
             return None
         return payload
     except Exception as exc:
-        log.debug("Segment %d first-pass AV latent skipped: %s", seg.index + 1, exc)
+        log.debug("Segment %d first-pass AV latent skipped: %s", idx + 1, exc)
         return None
 
 
@@ -759,17 +809,17 @@ def load_first_pass_low_carry(
     root = _cache_root(node_id)
     if root is None:
         return None
-    idx = cache_slot(seg, plan)
+    idx = seg.index
     meta_path = root / f"seg_{idx:04d}.pre.meta.json"
     low_path = root / f"seg_{idx:04d}.pre.low.pt"
-    if not low_path.is_file() or not meta_path.is_file():
+    if not low_path.is_file():
         return None
     try:
         if meta_path.is_file():
             stored = json.loads(meta_path.read_text(encoding="utf-8"))
             expected = first_pass_cache_fingerprint(seg, plan)
             if stored != expected:
-                if _reject_source_stale(stored, expected, seg_index=seg.index, quiet=True):
+                if _reject_source_stale(stored, expected, seg_index=idx, quiet=True):
                     return None
                 if not allow_stale:
                     return None
@@ -778,7 +828,7 @@ def load_first_pass_low_carry(
             return None
         return payload
     except Exception as exc:
-        log.debug("Segment %d SelfLift low-carry skipped: %s", seg.index + 1, exc)
+        log.debug("Segment %d SelfLift low-carry skipped: %s", idx + 1, exc)
         return None
 
 
@@ -795,7 +845,7 @@ def load_segment_av_latent(
     root = _cache_root(node_id)
     if root is None:
         return None
-    idx = cache_slot(seg, plan)
+    idx = seg.index
     meta_path = root / f"seg_{idx:04d}.meta.json"
     latent_path = root / f"seg_{idx:04d}.av.pt"
     if not meta_path.is_file() or not latent_path.is_file():
@@ -804,14 +854,14 @@ def load_segment_av_latent(
         stored = json.loads(meta_path.read_text(encoding="utf-8"))
         expected = segment_cache_fingerprint(seg, plan)
         if stored != expected:
-            if _reject_source_stale(stored, expected, seg_index=seg.index, quiet=True) or not allow_stale:
+            if _reject_source_stale(stored, expected, seg_index=idx, quiet=True) or not allow_stale:
                 return None
         payload = torch.load(latent_path, map_location="cpu", weights_only=False)
         if not isinstance(payload, dict) or "samples" not in payload:
             return None
         return payload
     except Exception as exc:
-        log.warning("Failed to load segment %d AV latent cache: %s", seg.index + 1, exc)
+        log.warning("Failed to load segment %d AV latent cache: %s", idx + 1, exc)
         return None
 
 
@@ -827,7 +877,7 @@ def _fingerprint_matches(
     root = _cache_root(node_id)
     if root is None:
         return False
-    meta_path = root / f"seg_{cache_slot(seg, plan):04d}.meta.json"
+    meta_path = root / f"seg_{seg.index:04d}.meta.json"
     if not meta_path.is_file():
         return False
     try:
@@ -837,7 +887,7 @@ def _fingerprint_matches(
             return True
         if _reject_source_stale(stored, expected, seg_index=seg.index, quiet=True):
             return False
-        return bool(allow_stale and _frames_exist(root, cache_slot(seg, plan), first_pass=False))
+        return bool(allow_stale and _frames_exist(root, seg.index, first_pass=False))
     except Exception:
         return False
 
@@ -849,13 +899,20 @@ def load_segment_cache(
     *,
     allow_stale: bool = False,
 ) -> torch.Tensor | None:
-    """Load a content-matched render. Missing or changed inputs never permit stale fill."""
+    """Load cached segment frames.
+
+    ``allow_stale=True``: used for「选择运行」+「全部导出」fill of unselected
+    segments. Prefer the last render on disk over blank/gray source placeholders
+    when the fingerprint drifted (pipeline bump, minor plan churn). A different
+    source video is never treated as usable stale — callers then passthrough
+    the current clip (v2v/rv2v) or skip (gen timelines).
+    """
     if not node_id:
         return None
     root = _cache_root(node_id)
     if root is None:
         return None
-    idx = cache_slot(seg, plan)
+    idx = seg.index
     meta_path = root / f"seg_{idx:04d}.meta.json"
     if not _frames_exist(root, idx, first_pass=False):
         return None
@@ -864,30 +921,35 @@ def load_segment_cache(
         if meta_path.is_file():
             stored = json.loads(meta_path.read_text(encoding="utf-8"))
             if stored != expected:
-                if _reject_source_stale(stored, expected, seg_index=seg.index):
+                if _reject_source_stale(stored, expected, seg_index=idx):
                     return None
                 diff = _fingerprint_diff_keys(stored, expected)
                 if not allow_stale:
                     log.info(
                         "Segment %d cache stale (diff=%s); re-run this segment to refresh.",
-                        seg.index + 1,
+                        idx + 1,
                         diff[:8],
                     )
                     return None
                 log.warning(
                     "Segment %d: using stale cache for export fill (diff=%s).",
-                    seg.index + 1,
+                    idx + 1,
                     diff[:8],
                 )
-        else:
+        elif not allow_stale:
             log.info(
                 "Segment %d cache missing meta; re-run this segment to refresh.",
-                seg.index + 1,
+                idx + 1,
             )
             return None
+        else:
+            log.warning(
+                "Segment %d: using cache without meta for export fill.",
+                idx + 1,
+            )
         return _load_frames(root, idx, first_pass=False)
     except Exception as exc:
-        log.warning("Failed to load segment %d cache: %s", seg.index + 1, exc)
+        log.warning("Failed to load segment %d cache: %s", idx + 1, exc)
         return None
 
 
@@ -906,7 +968,7 @@ def load_segment_audio(
     root = _cache_root(node_id)
     if root is None:
         return None
-    audio_path = root / f"seg_{cache_slot(seg, plan):04d}.audio.pt"
+    audio_path = root / f"seg_{seg.index:04d}.audio.pt"
     if not audio_path.is_file():
         return None
     try:
@@ -942,15 +1004,16 @@ def save_first_pass_cache(
     if root is None:
         return
     fp = first_pass_cache_fingerprint(seg, plan)
-    idx = cache_slot(seg, plan)
+    idx = seg.index
     meta_path = root / f"seg_{idx:04d}.pre.meta.json"
     latent_path = root / f"seg_{idx:04d}.pre.av.pt"
     handoff_path = root / f"seg_{idx:04d}.pre.handoff.json"
     low_path = root / f"seg_{idx:04d}.pre.low.pt"
     try:
-        _safe_unlink(meta_path)
         cpu_latent = _av_latent_to_cpu(av_latent)
         _write_via_temp(latent_path, lambda p: torch.save(cpu_latent, p))
+        text = json.dumps(fp, ensure_ascii=False, sort_keys=True)
+        _write_via_temp(meta_path, lambda p: p.write_text(text, encoding="utf-8"))
         if handoff:
             _write_via_temp(
                 handoff_path,
@@ -962,26 +1025,21 @@ def save_first_pass_cache(
         if isinstance(frames, torch.Tensor) and frames.numel() > 0:
             payload = _frames_to_disk(frames)
             _store_segment_frames(root, idx, payload, first_pass=True, plan=plan)
-        else:
-            _drop_ffv1_frames(root, idx, first_pass=True)
-            _drop_legacy_frames(root, idx, first_pass=True)
         if isinstance(low_carry, dict) and "samples" in low_carry:
             cpu_low = _av_latent_to_cpu(low_carry)
             _write_via_temp(low_path, lambda p: torch.save(cpu_low, p))
         elif low_path.is_file():
             _safe_unlink(low_path)
-        text = json.dumps(fp, ensure_ascii=False, sort_keys=True)
-        _write_via_temp(meta_path, lambda p: p.write_text(text, encoding="utf-8"))
         log.debug(
             "Cached first-pass segment %d for node %s (seed=%s)",
-            seg.index + 1,
+            idx + 1,
             node_id,
             fp.get("seed"),
         )
     except Exception as exc:
         log.warning(
             "Segment %d first-pass cache write skipped (%s).",
-            seg.index + 1,
+            idx + 1,
             exc,
         )
         for stray in root.glob(f".seg_{idx:04d}.pre.*"):
@@ -1024,7 +1082,7 @@ def load_first_pass_frames_stale(
     """Load first-pass frames (``.pre.frames.mkv``) for unselected pre-refine fill.
 
     Stale-tolerant counterpart of :func:`load_first_pass_cache`: fingerprint
-    a different seed does not invalidate the preview fill; other input changes do,
+    drift (different seed, sampling-knob churn) does NOT invalidate the fill,
     so「选择运行」re-roll previews merge all-first-pass frames instead of
     mixing a fresh first pass with cached refined renders. A different source
     video still rejects (same rule as the final-cache fill). Never raises.
@@ -1038,16 +1096,16 @@ def load_first_pass_frames_stale(
     root = _cache_root(node_id)
     if root is None:
         return None
-    idx = cache_slot(seg, plan)
+    idx = seg.index
     meta_path = root / f"seg_{idx:04d}.pre.meta.json"
     handoff_path = root / f"seg_{idx:04d}.pre.handoff.json"
-    if not _frames_exist(root, idx, first_pass=True) or not meta_path.is_file():
+    if not _frames_exist(root, idx, first_pass=True):
         return None
     try:
         if meta_path.is_file():
             stored = json.loads(meta_path.read_text(encoding="utf-8"))
             expected = first_pass_cache_fingerprint(seg, plan)
-            if _reject_source_stale(stored, expected, seg_index=seg.index, quiet=True):
+            if _reject_source_stale(stored, expected, seg_index=idx, quiet=True):
                 return None
         frames = _load_frames(root, idx, first_pass=True)
         if frames is None:
@@ -1064,7 +1122,7 @@ def load_first_pass_frames_stale(
             frames, plan=plan, handoff=handoff, match_len=match_len
         )
     except Exception as exc:
-        log.debug("Segment %d first-pass stale frames skipped: %s", seg.index + 1, exc)
+        log.debug("Segment %d first-pass stale frames skipped: %s", idx + 1, exc)
     return None
 
 
@@ -1079,7 +1137,7 @@ def load_first_pass_cache(
     root = _cache_root(node_id)
     if root is None:
         return None
-    idx = cache_slot(seg, plan)
+    idx = seg.index
     meta_path = root / f"seg_{idx:04d}.pre.meta.json"
     latent_path = root / f"seg_{idx:04d}.pre.av.pt"
     handoff_path = root / f"seg_{idx:04d}.pre.handoff.json"
@@ -1096,7 +1154,7 @@ def load_first_pass_cache(
         )
         if not isinstance(stored, dict) or stored != expected or missing_external:
             if isinstance(stored, dict) and _reject_source_stale(
-                stored, expected, seg_index=seg.index, quiet=True,
+                stored, expected, seg_index=idx, quiet=True,
             ):
                 return None
             diff = _fingerprint_diff_keys(stored, expected) if isinstance(stored, dict) else ["<invalid-meta>"]
@@ -1104,7 +1162,7 @@ def load_first_pass_cache(
                 diff = ["<unverified-external>", *diff]
             log.info(
                 "Segment %d first-pass cache miss (diff=%s); will sample first pass.",
-                seg.index + 1,
+                idx + 1,
                 diff[:8],
             )
             return None
@@ -1129,10 +1187,10 @@ def load_first_pass_cache(
                 if isinstance(loaded_low, dict) and "samples" in loaded_low:
                     low_carry = loaded_low
             except Exception as exc:
-                log.debug("Segment %d first-pass low-carry skipped: %s", seg.index + 1, exc)
+                log.debug("Segment %d first-pass low-carry skipped: %s", idx + 1, exc)
         return {"av_latent": payload, "frames": frames, "handoff": handoff, "low_carry": low_carry}
     except Exception as exc:
-        log.warning("Failed to load segment %d first-pass cache: %s", seg.index + 1, exc)
+        log.warning("Failed to load segment %d first-pass cache: %s", idx + 1, exc)
         return None
 
 
@@ -1148,8 +1206,8 @@ def prune_segment_cache(node_id: str | None, valid_indices) -> None:
     if not node_id:
         return
     try:
-        root = Path(folder_paths.get_output_directory()) / "minimax_seg_cache" / str(node_id)
-        if not root.is_dir():
+        root = _cache_dir_or_none(node_id)
+        if root is None or not root.is_dir():
             return
         valid = {int(i) for i in valid_indices}
         removed = 0
@@ -1178,8 +1236,8 @@ def first_pass_cache_disk_signature(node_id: str | None) -> str:
     """
     if not node_id:
         return ""
-    root = Path(folder_paths.get_output_directory()) / "minimax_seg_cache" / str(node_id)
-    if not root.is_dir():
+    root = _cache_dir_or_none(node_id)
+    if root is None or not root.is_dir():
         return ""
     parts: list[str] = []
     try:
@@ -1356,7 +1414,7 @@ def _external_segment_diff(stored_record: Any, expected_record: Any) -> list[str
 
 def _count_final_segment_files(root: Path) -> int:
     """Number of ``seg_XXXX`` final-render frame payloads; never raises."""
-    if not root.is_dir():
+    if root is None or not root.is_dir():
         return 0
     try:
         return sum(
@@ -1408,7 +1466,9 @@ def _inspect_external_group_cache(
     if not node_id:
         return result
 
-    root = Path(folder_paths.get_output_directory()) / "minimax_seg_cache" / str(node_id)
+    root = _cache_dir_or_none(node_id)
+    if root is None:
+        return result
     result["final_cached_count"] = _count_final_segment_files(root)
 
     # Plan-level knobs only. The group-derived keys cannot be rebuilt without the
@@ -1417,7 +1477,7 @@ def _inspect_external_group_cache(
     expected_knobs = {
         key: value
         for key, value in _comparable_first_pass_fingerprint(plan).items()
-        if key != EXTERNAL_SEGMENT_FP_KEY and key not in _inspect_drop_keys(plan)
+        if key != EXTERNAL_SEGMENT_FP_KEY
     }
     raw_groups = witness.get("groups")
     groups = [g for g in raw_groups if isinstance(g, dict)] if isinstance(raw_groups, list) else []
@@ -1448,11 +1508,9 @@ def _inspect_external_group_cache(
 
     for idx in indices:
         timing = timings[idx] if idx < len(timings) else {}
-        record = {k: v for k, v in groups[idx].items() if k != "slot"} if idx < len(groups) else None
-        from types import SimpleNamespace
-        slot = cache_slot(SimpleNamespace(index=idx), SimpleNamespace(external_groups_witness=witness, raw={})) if timings else idx
-        meta_path = root / f"seg_{slot:04d}.pre.meta.json"
-        latent_path = root / f"seg_{slot:04d}.pre.av.pt"
+        record = groups[idx] if idx < len(groups) else None
+        meta_path = root / f"seg_{idx:04d}.pre.meta.json"
+        latent_path = root / f"seg_{idx:04d}.pre.av.pt"
         meta_exists = meta_path.is_file()
         cache_exists = meta_exists and latent_path.is_file()
         stored: Any = None
@@ -1497,8 +1555,28 @@ def _inspect_external_group_cache(
             # keeps one group's cache independent of the others.
             if isinstance(record, dict) and stored_record != record:
                 diff.extend(_external_segment_diff(stored_record, record))
-            if stored.get("frames") != timing.get("frames"):
-                diff.append("external_length")
+            expected_end = timing.get("end")
+            stored_end = stored.get("end")
+            if expected_end is not None and stored_end is not None:
+                try:
+                    if int(stored_end) != int(expected_end):
+                        # This segment's own duration is unchanged but its frame
+                        # range moved: an earlier group got longer/shorter. Segments
+                        # are laid out back to back and each one is conditioned on
+                        # the previous clip's tail, so the range has to shift and
+                        # the segment must be re-sampled — but it is NOT this
+                        # group's duration that changed, so it gets its own label
+                        # instead of blaming「外接组时长」on an untouched group.
+                        own_dur_moved = (
+                            isinstance(stored_record, dict)
+                            and isinstance(record, dict)
+                            and stored_record.get("dur") != record.get("dur")
+                        )
+                        key = "external_length" if own_dur_moved else "external_shift"
+                        if key not in diff:
+                            diff.insert(0, key)
+                except (TypeError, ValueError):
+                    pass
             matches = bool(cache_exists and not diff)
             status = "valid" if matches else ("missing" if not cache_exists else "mismatch")
 
@@ -1597,7 +1675,9 @@ def inspect_first_pass_cache(
     if not node_id:
         return result
 
-    root = Path(folder_paths.get_output_directory()) / "minimax_seg_cache" / str(node_id)
+    root = _cache_dir_or_none(node_id)
+    if root is None:
+        return result
     all_segments = list(getattr(plan, "segments", None) or [])
     run_indices = getattr(plan, "run_indices", None)
     selected_set = frozenset(run_indices) if run_indices is not None else None
@@ -1611,7 +1691,7 @@ def inspect_first_pass_cache(
     stale_external = 0
     for seg in all_segments:
         is_selected = selected_set is None or int(seg.index) in selected_set
-        idx = cache_slot(seg, plan)
+        idx = int(seg.index)
         meta_path = root / f"seg_{idx:04d}.pre.meta.json"
         latent_path = root / f"seg_{idx:04d}.pre.av.pt"
         meta_exists = meta_path.is_file()
@@ -1678,8 +1758,8 @@ def inspect_first_pass_cache(
             final_cached += 1
         rows.append(
             {
-                "segment": seg.index + 1,
-                "index": seg.index,
+                "segment": idx + 1,
+                "index": idx,
                 "exists": cache_exists,
                 "matches": matches,
                 "status": status,
@@ -1734,8 +1814,8 @@ def clear_segment_cache(node_id: str | None, kind: str = "final") -> int:
         return 0
     if kind not in {"first_pass", "final", "all"}:
         raise ValueError("kind must be first_pass, final or all")
-    root = Path(folder_paths.get_output_directory()) / "minimax_seg_cache" / str(node_id)
-    if not root.is_dir():
+    root = _cache_dir_or_none(node_id)
+    if root is None or not root.is_dir():
         return 0
     try:
         entries = list(root.iterdir())
@@ -1758,12 +1838,3 @@ def clear_segment_cache(node_id: str | None, kind: str = "final") -> int:
     if removed:
         log.info("Cleared %s cache for node %s (%d file(s)).", kind, node_id, removed)
     return removed
-
-
-def invalidate_segment_final(node_id, seg, plan):
-    """Invalidate final metadata only; keep expensive renders for manual recovery."""
-    if not node_id:
-        return
-    root = _cache_root(node_id)
-    if root is not None:
-        _safe_unlink(root / f"seg_{cache_slot(seg, plan):04d}.meta.json")

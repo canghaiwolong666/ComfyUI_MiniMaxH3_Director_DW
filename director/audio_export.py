@@ -72,16 +72,12 @@ def _normalize_audio(audio: dict[str, Any] | None) -> dict[str, Any] | None:
     """Force reference audio to 44.1 kHz stereo before mux (any input format)."""
     if audio is None or not _audio_has_samples(audio):
         return audio
-    wave = audio["waveform"].detach().cpu().float()
+    wave = audio["waveform"]
     sr = int(audio.get("sample_rate") or SILENT_SAMPLE_RATE)
     try:
         import torchaudio
-        if wave.ndim == 1:
-            wave = wave[None, None, :]
-        elif wave.ndim == 2:
-            wave = wave[None, :, :]
-        if wave.ndim != 3 or wave.shape[0] != 1 or wave.shape[1] < 1:
-            raise ValueError("AUDIO 应为 [1, 声道, 采样点]")
+        if not isinstance(wave, torch.Tensor) or wave.ndim != 3:
+            return audio
         if sr != SILENT_SAMPLE_RATE:
             wave = torchaudio.functional.resample(wave, sr, SILENT_SAMPLE_RATE)
             sr = SILENT_SAMPLE_RATE
@@ -92,7 +88,8 @@ def _normalize_audio(audio: dict[str, Any] | None) -> dict[str, Any] | None:
             wave = wave[:, :2, :]
         return {"waveform": wave.contiguous(), "sample_rate": sr}
     except Exception as exc:
-        raise RuntimeError(f"参考音频重采样失败，不能保证音画同步: {exc}") from exc
+        log.warning("参考音频归一化到 44.1k 立体声失败（%s）；按原始格式 mux。", exc)
+        return audio
 
 
 def _materialize_ref_audio(ref, plan=None) -> dict[str, Any] | None:
@@ -115,36 +112,12 @@ def _materialize_ref_audio(ref, plan=None) -> dict[str, Any] | None:
 
 
 def _ref_audio_for_segment(seg, plan=None) -> dict[str, Any] | None:
-    """Route reference tracks explicitly; normalize before sequencing or mixing."""
-    output = (getattr(plan, "raw", None) or {}).get("output") or {}
-    mode = output.get("sourceAudioMode", "first")
-    refs = sorted(getattr(seg, "ref_audios", None) or [], key=lambda r: r.index)
-    tracks = []
-    for ref in refs:
-        if str(mode).startswith("slot") and str(ref.index + 1) != str(mode)[4:]:
-            continue
+    """First usable reference audio on a segment (the 'original sound' source)."""
+    for ref in (getattr(seg, "ref_audios", None) or []):
         audio = _materialize_ref_audio(ref, plan)
         if _audio_has_samples(audio):
-            tracks.append(_normalize_audio(audio)["waveform"].detach().cpu())
-    if not tracks:
-        return None
-    if mode == "sequence":
-        wave = torch.cat(tracks, dim=-1)
-    elif mode == "mix":
-        wave = torch.zeros(1, 2, max(t.shape[-1] for t in tracks))
-        for track in tracks:
-            wave[..., :track.shape[-1]] += track
-        # One constant gain protects peaks without changing timing or pumping.
-        wave /= max(1.0, float(wave.abs().max()))
-    else:
-        wave = tracks[0]
-        if len(tracks) > 1:
-            note = f"镜头 {seg.index + 1} 原声仅导出首条参考音频；可切换顺序播放或混音。"
-            warnings = getattr(plan, "validation_warnings", None)
-            if warnings is not None and note not in warnings:
-                warnings.append(note)
-            log.warning(note)
-    return {"waveform": wave, "sample_rate": SILENT_SAMPLE_RATE}
+            return _normalize_audio(audio)
+    return None
 
 
 def empty_audio_dict(sample_rate: int = SILENT_SAMPLE_RATE) -> dict[str, Any]:
@@ -177,11 +150,6 @@ def prepare_segment_audio_for_file_export(
         return _pad_or_trim_audio_to_frames(
             audio_dict, frame_count=n_frames, fps=fps, sample_rate=sr
         )
-
-    strategy = ((getattr(plan, "raw", None) or {}).get("output") or {}).get("sourceAudioMode", "first")
-    if mode == AUDIO_MODE_SOURCE and strategy != "first":
-        reference = _ref_audio_for_segment(seg, plan)
-        return _pad_or_trim_audio_to_frames(reference, frame_count=n_frames, fps=fps) if reference else None
 
     # source mode, or generate with empty model audio on tasks that can pass source.
     if mode == AUDIO_MODE_SOURCE or (
@@ -352,6 +320,10 @@ def _merge_generated_segment_audios(
 ) -> dict[str, Any]:
     """Concatenate per-segment AV audio into one timeline for merged video export."""
     sr = SILENT_SAMPLE_RATE
+    for gen in segment_audios:
+        if _audio_has_samples(gen):
+            sr = int(gen.get("sample_rate") or sr) or SILENT_SAMPLE_RATE
+            break
     counts = _segment_frame_counts_for_audio(
         plan, len(segment_audios), total_frames, frame_counts=frame_counts,
     )
@@ -360,7 +332,7 @@ def _merge_generated_segment_audios(
     for i, gen in enumerate(segment_audios):
         fc = counts[i] if i < len(counts) else 0
         part = _pad_or_trim_audio_to_frames(
-            _normalize_audio(gen) if _audio_has_samples(gen) else None,
+            gen if _audio_has_samples(gen) else None,
             frame_count=fc,
             fps=fps,
             sample_rate=sr,
@@ -470,22 +442,89 @@ def build_director_audio_outputs(
     if mode != AUDIO_MODE_SOURCE and not task_passes_source_audio(plan.global_task_key):
         return [empty_audio_dict(silent_sample_rate) for _ in images_out], None
 
-    segments = list(getattr(plan, "export_segments", None) or plan.segments)
-    counts = list(segment_frame_counts or [s.frame_count for s in segments])
-    if len(counts) != len(segments):
-        raise ValueError("导出音频的镜头数与画面帧数不一致")
-    tracks = [prepare_segment_audio_for_file_export(
-        plan, seg, audio_dict=None, frame_count=counts[i],
-    ) for i, seg in enumerate(segments)]
-    fallback = "silent" if any(not _audio_has_samples(a) for a in tracks) else None
+    timeline = plan.raw or {}
+    source_fallback: str | None = None
+
     if export_segments:
-        return [_pad_or_trim_audio_to_frames(
-            _normalize_audio(a), frame_count=counts[i], fps=fps,
-        ) for i, a in enumerate(tracks)], fallback
-    total = int(output_frame_end or sum(counts))
-    return [_merge_generated_segment_audios(
-        plan, tracks, total_frames=total, fps=fps, frame_counts=counts,
-    )], fallback
+        if plan.run_indices is not None:
+            seg_indices = sorted(plan.run_indices)
+        else:
+            seg_indices = list(range(len(plan.segments)))
+        outputs = []
+        for i, tensor in enumerate(images_out):
+            if i >= len(seg_indices):
+                outputs.append(empty_audio_dict(silent_sample_rate))
+                continue
+            seg = plan.segments[seg_indices[i]]
+            extracted = extract_timeline_audio(
+                timeline,
+                seg.start_frame,
+                seg.end_frame,
+                fps,
+                audio_cache=_execution_audio_cache(plan),
+            )
+            if mode == AUDIO_MODE_SOURCE and not _audio_has_samples(extracted):
+                extracted = _ref_audio_for_segment(seg, plan) or extracted
+            if mode == AUDIO_MODE_SOURCE and not _audio_has_samples(extracted):
+                hint = diagnose_source_audio_failure(
+                    timeline, seg.start_frame, seg.end_frame, fps
+                )
+                # Soft fallback: silent only (do not substitute model audio).
+                log.warning(
+                    "声音=使用原声，但片段 #%s 无源音轨（%s）；已回退为静音。",
+                    seg.index + 1, hint,
+                )
+                extracted = None
+                source_fallback = "silent"
+            audio = _coerce_audio_output(extracted, sample_rate=silent_sample_rate)
+            if segment_frame_counts is not None and i < len(segment_frame_counts):
+                n_frames = int(segment_frame_counts[i] or 0)
+            else:
+                n_frames = 0
+            if n_frames <= 0:
+                n_frames = int(getattr(tensor, "shape", [0])[0] or seg.frame_count or 0)
+            sr = int(audio.get("sample_rate") or silent_sample_rate)
+            outputs.append(
+                _pad_or_trim_audio_to_frames(
+                    audio, frame_count=n_frames, fps=fps, sample_rate=sr
+                )
+            )
+        return outputs, source_fallback
+
+    end = max(0, int(output_frame_end if output_frame_end is not None else plan.total_frames))
+    if images_out and hasattr(images_out[0], "shape"):
+        end = max(end, int(images_out[0].shape[0]))
+    extracted = (
+        extract_timeline_audio(
+            timeline, 0, end, fps, audio_cache=_execution_audio_cache(plan),
+        )
+        if end > 0
+        else None
+    )
+    if mode == AUDIO_MODE_SOURCE and not _audio_has_samples(extracted):
+        # Multi-segment source: use each segment's own reference audio, joined
+        # along the timeline (segments without a ref audio become silence).
+        refs = [_ref_audio_for_segment(seg, plan) for seg in (getattr(plan, "segments", None) or [])]
+        if any(a is not None for a in refs):
+            extracted = _merge_generated_segment_audios(
+                plan, refs, total_frames=end, fps=fps,
+            )
+    if mode == AUDIO_MODE_SOURCE and not _audio_has_samples(extracted):
+        hint = diagnose_source_audio_failure(timeline, 0, end, fps)
+        # Soft fallback after a successful video run: silent only (no model audio).
+        log.warning(
+            "声音=使用原声，但源视频无音轨（%s）；已回退为静音。",
+            hint,
+        )
+        extracted = None
+        source_fallback = "silent"
+    merged = _coerce_audio_output(extracted, sample_rate=silent_sample_rate)
+    sr = int(merged.get("sample_rate") or silent_sample_rate)
+    merged = _pad_or_trim_audio_to_frames(
+        merged, frame_count=end, fps=fps, sample_rate=sr
+    )
+    out = [merged] if len(images_out) == 1 else [empty_audio_dict(silent_sample_rate) for _ in images_out]
+    return out, source_fallback
 
 
 def source_audio_report_note(

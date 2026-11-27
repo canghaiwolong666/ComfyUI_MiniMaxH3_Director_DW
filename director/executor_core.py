@@ -26,6 +26,7 @@ from .refine_pack import (
     refine_will_sample,
 )
 from .refine_sampling import apply_segment_refine
+from .segment_loras import apply_segment_loras, describe_lora_rows
 from .frame_align import minimax_align_frame_count, pad_or_trim_frames
 from .audio_export import (
     AUDIO_MODE_GENERATE,
@@ -56,7 +57,7 @@ from .plan import (
     usable_ref_audio_indices,
     drop_unusable_audio_prompt_tags,
 )
-from .progress import report_director_progress, report_director_segment_preview
+from .progress import report_director_finish, report_director_progress, report_director_segment_preview
 from .h3_motion_context import (
     DEFAULT_AUDIO_CONTEXT_FRAMES,
     apply_motion_context,
@@ -79,6 +80,7 @@ from .segment_cache import (
     load_segment_cache,
     load_segment_handoff_meta,
     prune_segment_cache,
+    resolve_segment_cache_key,
     save_first_pass_cache,
     save_segment_cache,
 )
@@ -96,7 +98,7 @@ from .segment_continuity import (
     match_export_opening_grade,
     resolve_prev_segment_output,
 )
-from .vram_cleanup import cleanup_segment_vram
+from .vram_cleanup import cleanup_before_decode, cleanup_segment_vram
 
 log = logging.getLogger("ComfyUI-MiniMaxH3-Director.director.core")
 
@@ -109,9 +111,7 @@ def _segment_disk_cache_needed(
     hold_after_first: bool,
 ) -> bool:
     """Disk cache is for partial re-run / refine / continuity — not single-shot r2v."""
-    if hold_after_first:
-        return False
-    if will_refine:
+    if will_refine or hold_after_first:
         return True
     from .face_refine.pack import face_refine_enabled
     from .selflift.pack import selflift_enabled as _selflift_on
@@ -354,12 +354,15 @@ def _release_segment_pixels(
     progress_pos: dict[int, int],
     completed_pre_face: dict[int, torch.Tensor] | None = None,
     segment_pre_face: list[torch.Tensor] | None = None,
+    retain_frames: bool = False,
 ) -> bool:
     """Drop full-resolution pixels for a finished predecessor. Audio stays.
 
     Replaces IMAGE-list slots with a 1-frame poster. Safe after mp4 + the
     next segment has already pinned / phase-trimmed this index.
     """
+    if retain_frames:
+        return False
     idx = int(index)
     if idx < 0:
         return False
@@ -411,6 +414,7 @@ def execute_director_plan_core(
     plan: DirectorPlan,
     *,
     node_id: str | None = None,
+    cache_name: str | None = None,
     model,
     vae,
     audio_vae,
@@ -426,6 +430,7 @@ def execute_director_plan_core(
     clear_vram_between_segments: bool = True,
     clear_vram_before_refine: bool = False,
     clear_vram_before_face_refine: bool = False,
+    clear_vram_before_decode: bool = False,
     export_pre_face_refine: bool = False,
 ) -> tuple[
     torch.Tensor,
@@ -440,7 +445,10 @@ def execute_director_plan_core(
     list[torch.Tensor],
 ]:
     """Process every segment with MiniMax H3 conditioning + single-stage sampling."""
-    plan.segment_status = {}
+    # 缓存目录 key：填了「缓存文件夹名」用 <名字>_<节点id>，留空则只有节点 id（老工作流行为不变）。
+    # 进度上报必须继续用真实节点 id —— 前端是按画布节点 id 认进度条的。
+    progress_node_id = node_id
+    node_id = resolve_segment_cache_key(cache_name, node_id)
     plan.sample_seed = int(seed)
     plan.sample_cfg = float(cfg)
     plan.sample_steps = int(steps)
@@ -461,8 +469,7 @@ def execute_director_plan_core(
     all_segments = plan.segments
     # Drop caches for deleted/shortened timelines. Use every segment index (not
     # run_indices): unselected「选择运行」slots still fill merge/export from disk.
-    from .segment_identity import cache_slot
-    prune_segment_cache(node_id, [cache_slot(seg, plan) for seg in all_segments])
+    prune_segment_cache(node_id, [seg.index for seg in all_segments])
     # Strictly honor「选择运行」— never force-sample unselected segments.
     run_indices = plan.run_indices if plan.run_indices is not None else frozenset(range(len(all_segments)))
 
@@ -508,12 +515,6 @@ def execute_director_plan_core(
     # One timestamp folder per execute so all segments of this run stay together.
     mp4_run_dir = new_segment_mp4_run_dir(plan)
     plan.segment_mp4_run_dir = str(mp4_run_dir) if mp4_run_dir is not None else None
-    stream_mode = plan.export_mode == "stream"
-    if stream_mode:
-        if mp4_run_dir is None:
-            raise RuntimeError("流式导出目录不可写")
-        from .stream_export import StreamExport
-        plan.stream_export = StreamExport(mp4_run_dir, plan)
     if mp4_run_dir is not None:
         reports.append(f"Segment mp4 export dir: {mp4_run_dir}")
     if live_tae_preview:
@@ -527,6 +528,14 @@ def execute_director_plan_core(
         reports.append("VRAM: 二采前清理显存已开启（一采结束后、二采开始前卸载模型）。")
     if clear_vram_before_face_refine:
         reports.append("VRAM: 脸修前清理显存已开启（解码后、FaceRefine 开始前卸载模型）。")
+    if clear_vram_before_decode:
+        reports.append(
+            "VRAM: 解码前清理显存已开启（采样结束后只卸载 DiT，文本编码器与 VAE 保持驻留）。"
+        )
+    from .relay_vsr.pack import relay_vsr_enabled, relay_vsr_report_line
+
+    if relay_vsr_enabled(plan):
+        reports.append(relay_vsr_report_line(plan) or "RelayVSR: on")
     if export_pre_face_refine:
         extra = (
             "；分段导出另存 seg_XXXX_facepre.mp4"
@@ -610,7 +619,7 @@ def execute_director_plan_core(
     # True export lengths (post continuity trim). Kept after「分段导出」
     # replaces older IMAGE slots with 1-frame posters.
     segment_export_lengths: dict[int, int] = {}
-    export_segments_mode = plan.export_mode in {"segments", "stream"}
+    export_segments_mode = plan.export_mode == "segments"
 
     def _run_one_segment(
         seg, *, progress_index: int
@@ -623,6 +632,13 @@ def execute_director_plan_core(
             )
 
         ui_idx = seg.timeline_index
+        seg_model = model
+        seg_lora_label = describe_lora_rows(getattr(seg, "loras", None))
+        if seg_lora_label:
+            seg_model = apply_segment_loras(seg_model, getattr(seg, "loras", None))
+            reports.append(
+                f"Segment {ui_idx + 1}/{timeline_seg_total}: LoRA → {seg_lora_label}"
+            )
         will_refine = refine_will_sample(plan, seg)
         confirm_first = confirm_first_pass_enabled(plan)
         from .face_refine.pack import face_refine_enabled as _face_refine_on
@@ -630,17 +646,12 @@ def execute_director_plan_core(
         run_face_refine = _face_refine_on(plan)
         pre_cache = (
             load_first_pass_cache(node_id, seg, plan)
-            if will_refine or run_face_refine
+            if (confirm_first and will_refine) or run_face_refine
             else None
         )
         skip_first_sample = pre_cache is not None
         hold_after_first = confirm_first and will_refine and not skip_first_sample
         held_for_confirmation = held_for_confirmation or hold_after_first
-        plan.segment_status[seg.index] = {"stage": "awaiting_confirmation" if hold_after_first else "sampling"}
-        # Retire old final metadata before this shot is replaced. Interrupted or
-        # failed reruns must never resurrect the previous final as this result.
-        from .segment_cache import invalidate_segment_final
-        invalidate_segment_final(node_id, seg, plan)
         meta = {
             "frames_label": frames_label(seg),
             "task_key": seg.task_key,
@@ -649,7 +660,7 @@ def execute_director_plan_core(
         }
 
         report_director_progress(
-            node_id, segment_index=progress_index, segment_total=seg_total,
+            progress_node_id, segment_index=progress_index, segment_total=seg_total,
             phase="prepare", phase_value=0, phase_max=1, **meta,
         )
 
@@ -789,7 +800,7 @@ def execute_director_plan_core(
         assert_minimax_canvas(ctx_w, ctx_h)
 
         report_director_progress(
-            node_id, segment_index=progress_index, segment_total=seg_total,
+            progress_node_id, segment_index=progress_index, segment_total=seg_total,
             phase="prepare", phase_value=1, phase_max=1, **meta,
         )
 
@@ -836,7 +847,7 @@ def execute_director_plan_core(
             )
 
         report_director_progress(
-            node_id, segment_index=progress_index, segment_total=seg_total,
+            progress_node_id, segment_index=progress_index, segment_total=seg_total,
             phase="context_encode", phase_value=0, phase_max=1, **meta,
         )
 
@@ -992,10 +1003,10 @@ def execute_director_plan_core(
                         ):
                             segment_audios[run_pos] = prev_audio_trim
                     # output_chunks is dense (skipped slots omitted) — match by seg.index.
-                    if plan.export_mode in {"all", "stream"}:
+                    if plan.export_mode == "all":
                         for oi, oseg in enumerate(output_segments):
                             if getattr(oseg, "index", -1) == prev_idx:
-                                output_chunks[oi] = _poster_frame(prev_chunk) if stream_mode else prev_chunk
+                                output_chunks[oi] = prev_chunk
                                 break
                     prev_pre = completed_pre_refine.get(prev_idx)
                     if prev_pre is not None:
@@ -1006,11 +1017,11 @@ def execute_director_plan_core(
                         completed_pre_refine[prev_idx] = prev_pre
                         if run_pos is not None and run_pos < len(segment_pre_refine):
                             segment_pre_refine[run_pos] = prev_pre
-                        if plan.export_mode in {"all", "stream"}:
+                        if plan.export_mode == "all":
                             for oi, oseg in enumerate(output_segments):
                                 if getattr(oseg, "index", -1) == prev_idx:
                                     if oi < len(output_pre_chunks):
-                                        output_pre_chunks[oi] = _poster_frame(prev_pre) if stream_mode else prev_pre
+                                        output_pre_chunks[oi] = prev_pre
                                     break
                     prev_face = completed_pre_face.get(prev_idx)
                     if prev_face is not None:
@@ -1021,11 +1032,11 @@ def execute_director_plan_core(
                         completed_pre_face[prev_idx] = prev_face
                         if run_pos is not None and run_pos < len(segment_pre_face):
                             segment_pre_face[run_pos] = prev_face
-                        if plan.export_mode in {"all", "stream"}:
+                        if plan.export_mode == "all":
                             for oi, oseg in enumerate(output_segments):
                                 if getattr(oseg, "index", -1) == prev_idx:
                                     if oi < len(output_pre_face_chunks):
-                                        output_pre_face_chunks[oi] = _poster_frame(prev_face) if stream_mode else prev_face
+                                        output_pre_face_chunks[oi] = prev_face
                                     break
                     # Persist trimmed export so partial re-runs reload the same A/V lengths.
                     # replace_audio=False: do not unlink audio.pt when only video was hydrated.
@@ -1048,7 +1059,7 @@ def execute_director_plan_core(
                             replace_audio=False,
                         )
                         # Rewrite incremental mp4 so mid-run files match trimmed length.
-                        if plan.segment_status.get(prev_idx, {}).get("stage") == "awaiting_confirmation":
+                        if hold_after_first:
                             pre_path = maybe_export_segment_mp4(
                                 mp4_run_dir,
                                 plan,
@@ -1151,7 +1162,7 @@ def execute_director_plan_core(
             )
 
         report_director_progress(
-            node_id, segment_index=progress_index, segment_total=seg_total,
+            progress_node_id, segment_index=progress_index, segment_total=seg_total,
             phase="context_encode", phase_value=1, phase_max=1, **meta,
         )
 
@@ -1161,7 +1172,7 @@ def execute_director_plan_core(
 
         def _report_sample_phase(phase: str, value: float) -> None:
             report_director_progress(
-                node_id, segment_index=progress_index, segment_total=seg_total,
+                progress_node_id, segment_index=progress_index, segment_total=seg_total,
                 phase=phase, phase_value=value, phase_max=1, **meta,
             )
 
@@ -1184,7 +1195,7 @@ def execute_director_plan_core(
                 if not image_b64:
                     return
                 report_director_segment_preview(
-                    node_id,
+                    progress_node_id,
                     segment_index=ui_idx,
                     image_b64=image_b64,
                     width=width,
@@ -1215,7 +1226,7 @@ def execute_director_plan_core(
             )
         elif selflift_will_run(plan, seg):
             samples, low_carry = sample_selflift_stage(
-                model=model,
+                model=seg_model,
                 positive=positive,
                 negative=negative,
                 latent=latent,
@@ -1251,7 +1262,7 @@ def execute_director_plan_core(
             )
         else:
             samples = sample_single_stage(
-                model=model,
+                model=seg_model,
                 positive=positive,
                 negative=negative,
                 latent=latent,
@@ -1284,7 +1295,7 @@ def execute_director_plan_core(
             else:
                 try:
                     report_director_progress(
-                        node_id, segment_index=progress_index, segment_total=seg_total,
+                        progress_node_id, segment_index=progress_index, segment_total=seg_total,
                         phase="decode", phase_value=0, phase_max=1, **meta,
                     )
                     first_pass_gpu, _ = _decode_av_latent(
@@ -1347,7 +1358,7 @@ def execute_director_plan_core(
             suffix = f"p{int(pass_i)}"
             try:
                 report_director_progress(
-                    node_id, segment_index=progress_index, segment_total=seg_total,
+                    progress_node_id, segment_index=progress_index, segment_total=seg_total,
                     phase="decode", phase_value=0, phase_max=1, **meta,
                 )
                 decoded_p, audio_p = _decode_av_latent(
@@ -1389,7 +1400,7 @@ def execute_director_plan_core(
                 plan,
                 seg,
                 samples=samples,
-                model=model,
+                model=seg_model,
                 vae=vae,
                 audio_vae=audio_vae,
                 positive=positive,
@@ -1418,10 +1429,6 @@ def execute_director_plan_core(
             )
         else:
             refine_note = ""
-        stage = "awaiting_confirmation" if hold_after_first else (
-            "refine_failed" if "refine FAILED" in refine_note else "complete"
-        )
-        plan.segment_status[seg.index] = {"stage": stage, "detail": refine_note, "seed": int(seed)}
         samples = first_pass_samples if not run_refine else samples
         del upscale_frames
         if first_pass_gpu is not None:
@@ -1429,8 +1436,25 @@ def execute_director_plan_core(
             first_pass_gpu = None
         sample_s = time.perf_counter() - t_sample
 
+        # 采样 → 解码之间缺一个显存交接点：AV latent 已经算完，DiT 权重不再参与
+        # 解码，但它仍驻留显存，解码时就和 VAE 的解码张量抢空间，动态显存反复
+        # 换页，GPU 长时间空转（12GB 卡实测解码 400s+，同一 VAE 单独解码仅 55s）。
+        # 这里只卸载 DiT，文本编码器与视频/音频 VAE 保持驻留，下一段复用。
+        if clear_vram_before_decode:
+            t_clean = time.perf_counter()
+            freed_gb = cleanup_before_decode(enabled=True)
+            clean_s = time.perf_counter() - t_clean
+            log.info(
+                "Segment %s/%s: pre-decode VRAM cleanup done in %.1fs (freed %.2f GiB)",
+                ui_idx + 1, timeline_seg_total, clean_s, freed_gb,
+            )
+            reports.append(
+                f"Segment {ui_idx + 1}/{timeline_seg_total}: "
+                f"VRAM cleanup before decode (DiT unloaded, VAE kept, {clean_s:.1f}s)"
+            )
+
         report_director_progress(
-            node_id, segment_index=progress_index, segment_total=seg_total,
+            progress_node_id, segment_index=progress_index, segment_total=seg_total,
             phase="decode", phase_value=0, phase_max=1, **meta,
         )
         t_decode = time.perf_counter()
@@ -1454,7 +1478,7 @@ def execute_director_plan_core(
             plan=plan,
         )
         report_director_progress(
-            node_id, segment_index=progress_index, segment_total=seg_total,
+            progress_node_id, segment_index=progress_index, segment_total=seg_total,
             phase="decode", phase_value=1, phase_max=1, **meta,
         )
 
@@ -1515,7 +1539,7 @@ def execute_director_plan_core(
                 plan=plan,
                 seg=seg,
                 pack=plan.face_refine,
-                model=model,
+                model=seg_model,
                 vae=vae,
                 audio_vae=audio_vae,
                 clip=clip,
@@ -1571,6 +1595,17 @@ def execute_director_plan_core(
             )
             if not run_refine:
                 pre_chunk = chunk
+        if relay_vsr_enabled(plan) and not hold_after_first:
+            cleanup_segment_vram(enabled=True, unload_models=True)
+            from .relay_vsr.sample import apply_segment_relay_vsr
+
+            t_vsr = time.perf_counter()
+            chunk = apply_segment_relay_vsr(chunk, plan.vsr)
+            vsr_s = time.perf_counter() - t_vsr
+            reports.append(
+                f"Segment {ui_idx + 1}/{timeline_seg_total}: "
+                f"RelayVSR {int(chunk.shape[2])}x{int(chunk.shape[1])} ({vsr_s:.1f}s)"
+            )
         handoff = {
             "trim_frames": int(trim_frames),
             "export_frames": int(chunk.shape[0]),
@@ -1632,7 +1667,7 @@ def execute_director_plan_core(
         n_refine = refine_passes_for(getattr(plan, "refine", None)) if run_refine else 1
         if isinstance(pack, dict) and (pack.get("mode") or "") == "latent_upscale":
             n_refine = 1
-        if n_refine > 1 and not stream_mode:
+        if n_refine > 1:
             last_alias = copy_segment_mp4_suffix(
                 mp4_run_dir, plan, seg, dest_suffix=f"p{n_refine}",
             )
@@ -1684,6 +1719,7 @@ def execute_director_plan_core(
                 if int(stale) < int(seg.index) - 1 and int(stale) != last_run_idx:
                     _release_segment_pixels(
                         stale,
+                        retain_frames=bool(getattr(plan, "capture_segments", False)),
                         completed_outputs=completed_outputs,
                         completed_pre_refine=completed_pre_refine,
                         completed_refine_passes=completed_refine_passes,
@@ -1700,14 +1736,6 @@ def execute_director_plan_core(
                 chunk, audio_dict, pre_chunk, pre_face_chunk = _run_one_segment(
                     seg, progress_index=progress_pos[seg.index]
                 )
-            except BaseException as exc:
-                plan.segment_status[seg.index] = {"stage": "generation_failed", "detail": str(exc)}
-                from .run_status import write_run_status
-                try:
-                    write_run_status(plan, error=exc)
-                except OSError:
-                    pass
-                raise
             finally:
                 _release_segment_file_ref_audios(plan, seg)
             segment_outputs.append(chunk)
@@ -1720,6 +1748,7 @@ def execute_director_plan_core(
                 # Next pin + phase-trim already happened inside _run_one_segment.
                 _release_segment_pixels(
                     seg.index - 1,
+                    retain_frames=bool(getattr(plan, "capture_segments", False)),
                     completed_outputs=completed_outputs,
                     completed_pre_refine=completed_pre_refine,
                     completed_refine_passes=completed_refine_passes,
@@ -1729,14 +1758,14 @@ def execute_director_plan_core(
                     completed_pre_face=completed_pre_face,
                     segment_pre_face=segment_pre_face,
                 )
-            if plan.export_mode in {"all", "stream"}:
-                output_chunks.append(_poster_frame(chunk) if stream_mode else chunk)
-                output_pre_chunks.append(_poster_frame(pre_chunk) if stream_mode else pre_chunk)
-                output_pre_face_chunks.append(_poster_frame(pre_face_chunk) if stream_mode else pre_face_chunk)
+            if plan.export_mode == "all":
+                output_chunks.append(chunk)
+                output_pre_chunks.append(pre_chunk)
+                output_pre_face_chunks.append(pre_face_chunk)
                 output_segments.append(seg)
             continue
 
-        if plan.export_mode not in {"all", "stream"}:
+        if plan.export_mode != "all":
             continue
 
         # Prefer exact cache; pipeline-stale disk render is ok. A different
@@ -1792,14 +1821,9 @@ def execute_director_plan_core(
                 f"Segment {seg.index + 1}/{len(all_segments)}: loaded from cache "
                 f"({cached.shape[0]} frames{audio_note}{stale_note})"
             )
-            plan.segment_status[seg.index] = {"stage": "cached", "seed": None}
-            segment_export_lengths[seg.index] = int(cached.shape[0])
-            if stream_mode:
-                maybe_export_segment_mp4s(mp4_run_dir, plan, seg, cached, cached_audio,
-                    pre_frames=completed_pre_refine[seg.index])
-            output_chunks.append(_poster_frame(cached) if stream_mode else cached)
-            output_pre_chunks.append(_poster_frame(completed_pre_refine[seg.index]) if stream_mode else completed_pre_refine[seg.index])
-            output_pre_face_chunks.append(_poster_frame(cached) if stream_mode else cached)
+            output_chunks.append(cached)
+            output_pre_chunks.append(completed_pre_refine[seg.index])
+            output_pre_face_chunks.append(cached)
             output_segments.append(seg)
             continue
 
@@ -1807,7 +1831,6 @@ def execute_director_plan_core(
         # splice gray placeholders. If neither works, skip the slot (do not fail the run).
         fill = segment_passthrough_chunk(plan, seg)
         if fill is None:
-            plan.segment_status[seg.index] = {"stage": "omitted", "detail": "未选择运行且无有效缓存"}
             skipped_no_cache.append(seg.index + 1)
             reports.append(
                 f"Segment {seg.index + 1}/{len(all_segments)}: skipped — no cache "
@@ -1822,13 +1845,9 @@ def execute_director_plan_core(
             f"Segment {seg.index + 1}/{len(all_segments)}: source passthrough "
             f"({fill.shape[0]} frames, not sampled — outside run selection)"
         )
-        plan.segment_status[seg.index] = {"stage": "source_passthrough"}
-        segment_export_lengths[seg.index] = int(fill.shape[0])
-        if stream_mode:
-            maybe_export_segment_mp4(mp4_run_dir, plan, seg, fill)
-        output_chunks.append(_poster_frame(fill) if stream_mode else fill)
-        output_pre_chunks.append(_poster_frame(fill) if stream_mode else fill)
-        output_pre_face_chunks.append(_poster_frame(fill) if stream_mode else fill)
+        output_chunks.append(fill)
+        output_pre_chunks.append(fill)
+        output_pre_face_chunks.append(fill)
         output_segments.append(seg)
 
     if passthrough_indices:
@@ -1847,6 +1866,7 @@ def execute_director_plan_core(
     if not output_chunks and not segment_outputs:
         raise ValueError("Director plan produced no segments.")
 
+    report_director_finish(progress_node_id, seg_total)
     export_chunks = output_chunks if output_chunks else segment_outputs
     export_pre_chunks = output_pre_chunks if output_pre_chunks else segment_pre_refine
     export_pre_face_chunks = (
@@ -1861,13 +1881,13 @@ def execute_director_plan_core(
     # tail (phase-align pin gap) after that chunk was already appended here.
     for i, seg in enumerate(export_segments):
         patched = completed_outputs.get(seg.index)
-        if patched is not None and not stream_mode:
+        if patched is not None:
             export_chunks[i] = patched
         patched_pre = completed_pre_refine.get(seg.index)
-        if not stream_mode and patched_pre is not None and i < len(export_pre_chunks):
+        if patched_pre is not None and i < len(export_pre_chunks):
             export_pre_chunks[i] = patched_pre
         patched_face = completed_pre_face.get(seg.index)
-        if not stream_mode and patched_face is not None and i < len(export_pre_face_chunks):
+        if patched_face is not None and i < len(export_pre_face_chunks):
             export_pre_face_chunks[i] = patched_face
     # Aligned to export_chunks only (skipped slots are already omitted).
     export_audios: list[dict[str, Any]] = []
@@ -1901,20 +1921,6 @@ def execute_director_plan_core(
             )
             for pos, idx in enumerate(run_list)
         ]
-    plan.export_segments = export_segments
-    if stream_mode:
-        # Release the final rolling window before file assembly.
-        completed_outputs.clear()
-        completed_pre_refine.clear()
-        completed_pre_face.clear()
-        completed_refine_passes.clear()
-        segment_outputs[:] = [_poster_frame(t) for t in segment_outputs]
-        segment_pre_refine[:] = [_poster_frame(t) for t in segment_pre_refine]
-        segment_pre_face[:] = [_poster_frame(t) for t in segment_pre_face]
-        chunk = pre_chunk = pre_face_chunk = cached = fill = patched = patched_pre = patched_face = None
-        gc.collect()
-        files, export_frame_counts = plan.stream_export.finish(export_segments, held=held_for_confirmation)
-        reports.append("流式合片（不输出整条 IMAGE）: " + str(files))
     if export_segments_mode:
         # Never assemble the full timeline in RAM. Layout uses the segment list
         # (older slots are 1-frame posters after release).
@@ -1935,7 +1941,9 @@ def execute_director_plan_core(
             pre_face_combined = None
             segment_pre_face = []
         reports.append(
-            f"Export mode: {plan.export_mode} — released prior-segment pixels after file export "
+            "Export mode: segments — retained actual frames for downstream processing."
+            if getattr(plan, "capture_segments", False) else
+            "Export mode: segments — released prior-segment pixels after mp4 "
             "and continuity pin (no full-timeline concat)."
         )
     else:
@@ -1968,13 +1976,17 @@ def execute_director_plan_core(
         else:
             pre_face_combined = None
             segment_pre_face = []
-    from .run_status import write_run_status, completion_message
-    status_path = write_run_status(plan)
-    reports.extend(getattr(plan, "validation_warnings", []))
-    reports.append(f"运行记录: {status_path}")
-    message = completion_message(plan)
-    if message:
-        reports.append(message)
+    if getattr(plan, "capture_segments", False):
+        from .segment_outputs import capture_segment_outputs
+        plan.actual_segment_outputs = capture_segment_outputs(
+            combined, export_chunks, export_segments, plan.export_mode, plan.frame_rate
+        )
+        # Use the final post-continuity tensors, not earlier list entries which
+        # may precede the next segment's phase-alignment tail trim.
+        if export_segments_mode:
+            segment_outputs = list(export_chunks)
+            segment_audios = export_audios
+            export_frame_counts = [int(chunk.shape[0]) for chunk in export_chunks]
     shift_cache.clear()
     if clear_vram_between_segments:
         cleanup_segment_vram(enabled=True, unload_models=False)

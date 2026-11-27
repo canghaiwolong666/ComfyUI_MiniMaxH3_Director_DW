@@ -42,7 +42,6 @@ def report_director_progress(
     phase: str,
     phase_value: float = 0,
     phase_max: float = 1,
-    status_message: str = "",
     frames_label: str = "",
     task_key: str = "",
     timeline_segment_index: int | None = None,
@@ -76,7 +75,6 @@ def report_director_progress(
     )
 
     payload = {
-        "status_message": status_message,
         "node_id": str(node_id),
         "segment": segment_index + 1,
         "segment_total": segment_total,
@@ -157,13 +155,12 @@ def report_director_segment_preview(
         log.debug("Director preview send skipped: %s", exc)
 
 
-def report_director_finish(node_id: str | None, segment_total: int, status_message: str = "") -> None:
+def report_director_finish(node_id: str | None, segment_total: int) -> None:
     report_director_progress(
         node_id,
         segment_index=max(0, segment_total - 1),
         segment_total=max(1, segment_total),
         phase="finish",
-        status_message=status_message,
         phase_value=1,
         phase_max=1,
     )

@@ -8,8 +8,6 @@ import shutil
 import subprocess
 import tempfile
 import wave
-import uuid
-import itertools
 from pathlib import Path
 from typing import Any
 
@@ -36,8 +34,6 @@ def _even(n: int) -> int:
 def _frames_to_rgb_u8(frames: torch.Tensor) -> np.ndarray:
     if not isinstance(frames, torch.Tensor) or frames.ndim != 4:
         raise ValueError(f"Expected NHWC frames tensor, got {type(frames)} shape={getattr(frames, 'shape', None)}")
-    if frames.dtype == torch.uint8:
-        return frames.detach().cpu().numpy()[..., :3]
     arr = frames.detach().cpu().float().clamp(0.0, 1.0).numpy()
     if arr.shape[-1] >= 3:
         arr = arr[..., :3]
@@ -90,12 +86,7 @@ def write_frames_to_mp4(
     fps: float,
     audio: dict[str, Any] | None = None,
 ) -> Path:
-    """Write one clip without allocating a second full raw-video byte buffer."""
-    return write_frame_batches_to_mp4(path, [frames], fps=fps, audio=audio)
-
-
-def write_frame_batches_to_mp4(path, batches, *, fps, audio=None):
-    """Consume NHWC batches lazily. Peak conversion memory is eight frames."""
+    """Write NHWC float frames to ``path`` as H.264 MP4. Raises on failure."""
     ffmpeg = _ffmpeg_bin()
     if not ffmpeg:
         raise RuntimeError(
@@ -108,13 +99,10 @@ def write_frame_batches_to_mp4(path, batches, *, fps, audio=None):
     if fps <= 0:
         fps = 24.0
 
-    batches = iter(batches)
-    first = next(batches, None)
-    if first is None or first.ndim != 4 or len(first) == 0:
+    rgb = _pad_even_hw(_frames_to_rgb_u8(frames))
+    n, h, w, _ = rgb.shape
+    if n <= 0:
         raise ValueError("No frames to encode")
-    h, w = _even(first.shape[1]), _even(first.shape[2])
-    batches = itertools.chain([first], batches)
-    del first
 
     tmp_dir = tempfile.mkdtemp(prefix="minimax_mp4_")
     tmp_mp4 = Path(tmp_dir) / "out.mp4"
@@ -155,44 +143,40 @@ def write_frame_batches_to_mp4(path, batches, *, fps, audio=None):
             "+faststart",
         ]
         if has_audio:
-            cmd += ["-c:a", "aac", "-b:a", "192k", "-af", "apad", "-shortest"]
+            cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"]
         else:
             cmd += ["-an"]
         cmd.append(str(tmp_mp4))
 
-        # File-backed stderr cannot deadlock while stdin is being streamed.
-        with tempfile.TemporaryFile() as errors:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        # Do not write+close stdin then communicate(): on Linux that raises
+        # ``ValueError: flush of closed file`` after ffmpeg closes the pipe.
+        # communicate(input=) writes and closes once, and drains stderr.
+        raw = np.ascontiguousarray(rgb)
+        try:
+            _stdout, stderr = proc.communicate(input=raw.tobytes())
+        except (BrokenPipeError, ValueError) as exc:
+            # ffmpeg already closed stdin (common after a long rawvideo feed).
             try:
-                for batch in batches:
-                    if (_even(batch.shape[1]), _even(batch.shape[2])) != (h, w):
-                        raise ValueError("流式合片尺寸不一致；请统一各镜头的输出宽高")
-                    for start in range(0, len(batch), 8):
-                        rgb = _pad_even_hw(_frames_to_rgb_u8(batch[start:start + 8]))
-                        proc.stdin.write(np.ascontiguousarray(rgb).tobytes())
-                proc.stdin.close()
-                proc.wait(timeout=180)
-                if proc.returncode != 0:
-                    raise RuntimeError(f"ffmpeg exited with {proc.returncode}")
-            except BaseException as exc:
                 if proc.poll() is None:
-                    proc.kill()
+                    proc.wait(timeout=180)
+            except Exception:
+                proc.kill()
                 proc.wait()
-                if proc.stdin and not proc.stdin.closed:
-                    try:
-                        proc.stdin.close()
-                    except OSError:
-                        pass
-                errors.seek(0)
-                error = errors.read().decode("utf-8", errors="replace")[-4000:]
-                if isinstance(exc, Exception):
-                    raise RuntimeError(f"视频导出失败: {exc}; {error}") from exc
-                raise
-        if not tmp_mp4.is_file() or tmp_mp4.stat().st_size <= 0:
-            raise RuntimeError("ffmpeg produced no video")
+            stderr = b""
+            if not tmp_mp4.is_file() or tmp_mp4.stat().st_size <= 0:
+                raise RuntimeError(f"ffmpeg encode failed: {exc}") from exc
+        if proc.returncode not in (0, None) or not tmp_mp4.is_file() or tmp_mp4.stat().st_size <= 0:
+            err = (stderr or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ffmpeg encode failed (code={proc.returncode}): {err or 'unknown'}")
 
         # Atomic-ish publish: write to sibling temp then replace.
-        publish_tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+        publish_tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
         try:
             if publish_tmp.exists():
                 publish_tmp.unlink()

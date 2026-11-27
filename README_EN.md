@@ -1,7 +1,6 @@
-# ComfyUI MiniMax H3 Director
+# LinG MiniMax H3 Director
 
 Multi-segment AV timeline director for **official ComfyUI MiniMax-H3**.  
-Repository: [AIMixer/ComfyUI_MiniMaxH3_Director](https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director)
 
 **中文文档** → [README.md](README.md)
 
@@ -81,33 +80,15 @@ Refine `nvidia_rtx_vsr` needs an NVIDIA GPU: `pip install nvidia-vfx --extra-ind
 
 ## Installation
 
-### Method 1: Manual (standard)
+Copy the `ComfyUI_MiniMaxH3_Director` directory into `ComfyUI/custom_nodes/`. Install dependencies with the Python environment used by ComfyUI, then restart ComfyUI.
 
 ```bash
-cd ComfyUI/custom_nodes
-git clone https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director.git
-
-pip install -r ComfyUI_MiniMaxH3_Director/requirements.txt
+python -m pip install -r ComfyUI/custom_nodes/ComfyUI_MiniMaxH3_Director/requirements.txt
 ```
-
-Restart ComfyUI.
-
-### Method 2: ComfyUI Manager
-
-1. Open **ComfyUI Manager**
-2. Choose **Install via Git URL**
-3. Enter `https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director.git` and install
-4. Restart ComfyUI
 
 ## Models & workflow downloads
 
-Full pack (**MiniMax H3 weights** + **example JSON workflows**):
-
-**[Comfyit · article 506 — MiniMax H3 models & workflows](https://comfyit.cn/article/506)**
-
-Merge `models/` into `ComfyUI/models/`, then drag a JSON workflow into ComfyUI.
-
-Also available:
+Example workflows are available in `example_workflows/`. Place the model files in the matching folders under `ComfyUI/models/`.
 
 - **Hugging Face:** [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3)
 - **ComfyUI docs:** [MiniMax H3 workflows](https://docs.comfy.org/tutorials/video/minimax/minimax-h3)
@@ -138,10 +119,8 @@ This repo ships examples under `example_workflows/`:
 ## Quick start
 
 1. Ensure ComfyUI ≥ **0.30.0** with MiniMax H3 nodes
-2. Load an example from [article 506](https://comfyit.cn/article/506) or `example_workflows/`
+2. Load an example from `example_workflows/`.
 3. Connect UNET / CLIP / video_vae / audio_vae, edit the timeline UI, Queue
-
-**Video tutorial:** [Bilibili playlist · plugin usage](https://space.bilibili.com/1997403556/lists/8357740)
 
 ### Default sampling
 
@@ -195,35 +174,9 @@ Mirror the two official conditioning nodes and feed **multi-group** batches into
 4. Match `task_type` to the port (t2v/i2v/fl2v ↔ `i2v_groups`; r2v ↔ `r2v_groups`); do not connect both ports at once
 5. When linked, graph wiring overrides UI cards (external priority); Run-select still applies by group index
 
-## Ecosystem · [Comfyit](https://comfyit.cn/)
-
-[Comfyit](https://comfyit.cn/) provides environment, models, workflows, and tutorials:
-
-| Resource | Link |
-|----------|------|
-| Models & workflows pack | [comfyit.cn/article/506](https://comfyit.cn/article/506) |
-| Official MiniMax H3 docs | [docs.comfy.org · MiniMax H3](https://docs.comfy.org/tutorials/video/minimax/minimax-h3) |
-| Plugin video tutorials | [Bilibili playlist](https://space.bilibili.com/1997403556/lists/8357740) |
-| Product center | [comfyit.cn/products](https://comfyit.cn/products) |
-| Plugins | [comfyit.cn/plugins](https://comfyit.cn/plugins) |
-| Models | [comfyit.cn/resources/models](https://comfyit.cn/resources/models) |
-| Workflows | [comfyit.cn/workflows](https://comfyit.cn/workflows) |
-
-## Contact
-
-| | |
-|---|---|
-| **Maintainer** | [AIMixer](https://github.com/AIMixer) |
-| **Repository** | [github.com/AIMixer/ComfyUI_MiniMaxH3_Director](https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director) |
-| **Sibling plugin** | [ComfyUI_Bernini_Director](https://github.com/AIMixer/ComfyUI_Bernini_Director) |
-| **Author QQ** | **3697688140** |
-| **Bilibili** | [space.bilibili.com/1997403556](https://space.bilibili.com/1997403556) |
-| **Plugin tutorials** | [Bilibili playlist · usage](https://space.bilibili.com/1997403556/lists/8357740) |
-| **QQ groups** | **551482703** · **425064221** · **559826331** |
-| **Comfyit** | [comfyit.cn](https://comfyit.cn/) |
-
 ## Credits
 
+- Original director plugin by AI搅拌手. The LinG distribution updates the display name and examples.
 - [Comfy-Org / ComfyUI](https://github.com/Comfy-Org/ComfyUI) — official MiniMax H3 support
 - [MiniMax-AI](https://github.com/MiniMax-AI) — MiniMax H3 model
 - [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) — weights & docs
