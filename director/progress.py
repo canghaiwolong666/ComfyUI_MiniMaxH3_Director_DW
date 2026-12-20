@@ -149,7 +149,14 @@ def report_director_segment_preview(
         from server import PromptServer
 
         srv = PromptServer.instance
-        if srv:
+        if srv and srv.client_id:
+            try:
+                from comfy_execution.utils import get_executing_context
+                context = get_executing_context()
+                if context and str(context.node_id) == str(node_id):
+                    payload["prompt_id"] = str(context.prompt_id)
+            except ImportError:
+                pass
             srv.send_sync("minimax_director_preview", payload, srv.client_id)
     except Exception as exc:
         log.debug("Director preview send skipped: %s", exc)

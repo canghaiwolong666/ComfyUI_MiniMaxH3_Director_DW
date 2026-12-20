@@ -114,6 +114,8 @@ def source_identity_changed(stored: Any, expected: dict[str, Any]) -> bool:
     Gen timelines (no source clips) never count as a source change, so stale
     fill/continuity still work after pipeline-only fingerprint churn.
     """
+    if (stored.get("timed_guides") if isinstance(stored, dict) else None) != expected.get("timed_guides"):
+        return True
     exp = expected.get(SOURCE_VIDEO_FP_KEY) or []
     if not exp:
         return False
@@ -318,6 +320,8 @@ def _segment_identity_fingerprint(seg: SegmentPlan, plan: DirectorPlan) -> dict[
             else CONTINUITY_PIPELINE_ID
         ),
     }
+    if getattr(seg, "guide_identity", None):
+        payload["timed_guides"] = seg.guide_identity
     if plan.continuity_enabled and bool(getattr(plan, "continuity_keep_tail", True)):
         payload["continuity_keep_tail"] = True
     witness = getattr(plan, "external_groups_witness", None)

@@ -900,6 +900,10 @@ def execute_director_plan_core(
             ref_audios=ref_audios,
             ref_image_size=official_ref_image_size(resolve_ref_image_size(seg, plan)),
         )
+        guides = getattr(seg, "timed_guides", [])
+        if guides:
+            from .ling_guides import inject_guides
+            positive = inject_guides(seg, positive, latent, vae, ctx_w, ctx_h, sample_len)
         cond_s = time.perf_counter() - t_cond
 
         from .semantic_bridge import apply_semantic_bridge
@@ -1176,7 +1180,13 @@ def execute_director_plan_core(
                 phase=phase, phase_value=value, phase_max=1, **meta,
             )
 
+        last_preview = 0.0
         def _report_step_preview(step: int, total_steps: int, x0) -> None:
+            nonlocal last_preview
+            now = time.monotonic()
+            if step and step + 1 < total_steps and now - last_preview < 1.0:
+                return
+            last_preview = now
             # Live clip for the batch-card / 采样预览 slot (KJNodes-style looping WebP).
             try:
                 from .tae_preview import (
@@ -1186,12 +1196,14 @@ def execute_director_plan_core(
                     x0_to_preview_frames,
                 )
 
-                frames = x0_to_preview_frames(x0, max_frames=LIVE_PREVIEW_MAX_FRAMES, max_side=512)
+                frames = x0_to_preview_frames(x0, max_frames=min(8, LIVE_PREVIEW_MAX_FRAMES), max_side=384)
                 if not frames:
                     return
                 image_b64, mime, width, height = encode_preview_payload(
                     frames, fps=LIVE_PREVIEW_FPS
                 )
+                if len(image_b64 or "") > 1024 * 1024:
+                    image_b64, mime, width, height = encode_preview_payload([frames[len(frames)//2]])
                 if not image_b64:
                     return
                 report_director_segment_preview(
@@ -1209,6 +1221,11 @@ def execute_director_plan_core(
             except Exception as exc:
                 log.debug("Live TAE preview skipped: %s", exc)
 
+        if guides or (seg.task_key == "r2v" and not use_motion_context and not skip_first_sample):
+            from .ling_guides import verify_conditions
+            note = verify_conditions(positive, ref_images, ref_videos, guides)
+            log.info("Segment #%d %s", seg.index + 1, note)
+            reports.append(note)
         t_sample = time.perf_counter()
         if skip_first_sample:
             samples = pre_cache["av_latent"]

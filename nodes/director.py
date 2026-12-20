@@ -5,6 +5,7 @@ from __future__ import annotations
 import comfy.samplers
 
 from ..director.executor_core import execute_director_plan_core
+from ..director.ling_guides import PROTOCOL, bind_guides, disk_signature
 from .director_common import (
     finalize_director_outputs,
     prepare_director_plan,
@@ -203,6 +204,7 @@ class MiniMaxH3Director:
                         ),
                     },
                 ),
+                "spatial_protocol": (["off", PROTOCOL], {"default": "off", "tooltip": "LinG timed keyframes, supplied by timeline_data."}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
@@ -254,7 +256,7 @@ class MiniMaxH3Director:
         # Do not return NaN: that would re-run every Director queue even when
         # confirm_first_pass is off. Linked Refine is None here, so fingerprint
         # the .pre cache files that only the confirmation hold writes.
-        del kwargs
+        guides = disk_signature(kwargs.get("timeline_data"))
         from ..director.segment_cache import (
             first_pass_cache_disk_signature,
             resolve_segment_cache_key,
@@ -262,9 +264,8 @@ class MiniMaxH3Director:
 
         # Must resolve the same directory the executor will read/write, otherwise
         # the confirm-first-pass hold never sees its own written .pre cache.
-        return first_pass_cache_disk_signature(
-            resolve_segment_cache_key(cache_name, unique_id)
-        )
+        stamp = first_pass_cache_disk_signature(resolve_segment_cache_key(cache_name, unique_id))
+        return (stamp, guides) if guides else stamp
 
     RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "INT", "IMAGE", "STRING", "IMAGE", "IMAGE", "MMX_DIR_SEGMENTS")
     RETURN_NAMES = (
@@ -337,6 +338,7 @@ class MiniMaxH3Director:
         export_pre_face_refine=False,
         cache_name="",
         capture_segments=False,
+        spatial_protocol="off",
         **kwargs,
     ):
         del kwargs
@@ -359,6 +361,8 @@ class MiniMaxH3Director:
             face_refine=face_refine,
             vsr=vsr,
         )
+        bind_guides(plan, timeline_data, spatial_protocol, any(v is not None for v in (
+            i2v_groups, r2v_groups, selflift, refine, face_refine, vsr)))
         plan.capture_segments = bool(capture_segments)
         codec = str(cache_frames_codec or "raw").strip().lower()
         plan.cache_frames_codec = "ffv1" if codec == "ffv1" else "raw"

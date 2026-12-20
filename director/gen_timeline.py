@@ -707,6 +707,10 @@ def build_gen_director_plan(
             )
         )
 
+        if seg_task_key == "r2v" and not use_global and not common_enabled:
+            from .ling_guides import verify_reference_slots
+            verify_reference_slots(segments[-1], seg_data)
+
     total = int(segment_ranges[-1][1]) if segment_ranges else int(source_video.shape[0])
     if is_prompt_batch_timeline(timeline, task_key):
         timeline_mode = "prompt_batch"
