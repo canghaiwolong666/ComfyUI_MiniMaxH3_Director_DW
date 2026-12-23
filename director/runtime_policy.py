@@ -83,17 +83,23 @@ class SampledMemory:
             self.process = None
 
     def observe(self):
+        snapshot = {}
         if self.process is not None:
             try:
-                self.rss = max(self.rss or 0, self.process.memory_info().rss)
+                rss = self.process.memory_info().rss
+                self.rss = max(self.rss or 0, rss)
+                snapshot['rss_mib'] = rss >> 20
             except Exception:
                 self.process = None
         if getattr(self.device, "type", None) == "cuda":
             try:
                 import torch
-                self.gpu = max(self.gpu or 0, torch.cuda.memory_allocated(self.device))
+                allocated = torch.cuda.memory_allocated(self.device)
+                self.gpu = max(self.gpu or 0, allocated)
+                snapshot['allocated_mib'] = allocated >> 20
             except Exception:
                 self.device = None
+        return snapshot
 
     def report(self):
         def mib(value):

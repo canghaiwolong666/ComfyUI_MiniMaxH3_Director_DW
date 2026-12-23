@@ -9,6 +9,7 @@ import comfy.samplers
 from ..director.runtime_policy import attention_choices, select_attention
 
 from ..director.executor_core import execute_director_plan_core
+from ..director.progress import DirectorProgress, report_director_finish
 from ..director.ling_guides import PROTOCOL, bind_guides, disk_signature
 from .director_common import (
     finalize_director_outputs,
@@ -350,42 +351,46 @@ class MiniMaxH3Director:
     ):
         del kwargs
 
-        prepare_start = time.perf_counter()
-        plan = prepare_director_plan(
-            timeline_data=timeline_data,
-            task_type=task_type,
-            global_prompt=global_prompt,
-            total_frames=total_frames,
-            frame_rate=frame_rate,
-            width=width,
-            height=height,
-            ref_max_size=ref_max_size,
-            unique_id=unique_id,
-            i2v_groups=i2v_groups,
-            r2v_groups=r2v_groups,
-            semantic_bridge=semantic_bridge,
-            selflift=selflift,
-            refine=refine,
-            face_refine=face_refine,
-            vsr=vsr,
-        )
-        bind_guides(plan, timeline_data, spatial_protocol, any(v is not None for v in (
-            i2v_groups, r2v_groups, selflift, refine, face_refine, vsr)))
-        from ..director.model_identity import execution_model_chain
-
-        plan.sample_model_chain = execution_model_chain(prompt, unique_id, model)
-        plan.h3_attention = h3_attention
-        model = select_attention(model, h3_attention)
-        plan.prepare_seconds = time.perf_counter() - prepare_start
-        plan.capture_segments = bool(capture_segments)
-        codec = str(cache_frames_codec or "raw").strip().lower()
-        plan.cache_frames_codec = "ffv1" if codec == "ffv1" else "raw"
-
+        progress = DirectorProgress(unique_id)
+        plan = None
         try:
+            progress.begin("plan")
+            prepare_start = time.perf_counter()
+            plan = prepare_director_plan(
+                timeline_data=timeline_data,
+                task_type=task_type,
+                global_prompt=global_prompt,
+                total_frames=total_frames,
+                frame_rate=frame_rate,
+                width=width,
+                height=height,
+                ref_max_size=ref_max_size,
+                unique_id=unique_id,
+                i2v_groups=i2v_groups,
+                r2v_groups=r2v_groups,
+                semantic_bridge=semantic_bridge,
+                selflift=selflift,
+                refine=refine,
+                face_refine=face_refine,
+                vsr=vsr,
+            )
+            bind_guides(plan, timeline_data, spatial_protocol, any(v is not None for v in (
+                i2v_groups, r2v_groups, selflift, refine, face_refine, vsr)))
+            from ..director.model_identity import execution_model_chain
+
+            plan.sample_model_chain = execution_model_chain(prompt, unique_id, model)
+            plan.h3_attention = h3_attention
+            model = select_attention(model, h3_attention)
+            plan.prepare_seconds = time.perf_counter() - prepare_start
+            plan.capture_segments = bool(capture_segments)
+            codec = str(cache_frames_codec or "raw").strip().lower()
+            plan.cache_frames_codec = "ffv1" if codec == "ffv1" else "raw"
+            progress.begin("setup")
             combined, segment_outputs, segment_audios, report, export_frame_counts, pre_combined, pre_segments, held_for_confirmation, pre_face_combined, pre_face_segments = (
                 execute_director_plan_core(
                     plan,
                     node_id=unique_id,
+                    progress=progress,
                     cache_name=cache_name,
                     model=model,
                     vae=video_vae,
@@ -427,8 +432,15 @@ class MiniMaxH3Director:
             if capture_segments and not held_for_confirmation:
                 from ..director.segment_outputs import bind_final_images
                 segments = bind_final_images(segments, result[0])
-            return (*result, segments if capture_segments and not held_for_confirmation
-                    else ExecutionBlocker(None))
+            outputs = (*result, segments if capture_segments and not held_for_confirmation
+                       else ExecutionBlocker(None))
+            progress.end()
+            report_director_finish(unique_id, progress.completed_segments)
+            return outputs
+        except BaseException as exc:
+            # ComfyUI InterruptProcessingException inherits BaseException.
+            progress.failed(exc)
+            raise
         finally:
             # Full source/reference PCM is execution-scoped.
             cache = getattr(plan, "audio_decode_cache", None)

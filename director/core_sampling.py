@@ -211,6 +211,8 @@ def sample_single_stage(
         guider.sample if (on_step_preview is not None or on_step_state is not None) else None
     )
     if orig_sample is not None:
+        # Avoid retaining a bound method (and its model) on a normally unmodified guider.
+        inherited_sample = "sample" not in getattr(guider, "__dict__", {"sample": None})
         every = max(1, int(preview_every))
 
         def sample_wrapped(noise, latent_image, sampler, sigmas_in, **kwargs):
@@ -244,7 +246,10 @@ def sample_single_stage(
         out = _run_official()
     finally:
         if orig_sample is not None:
-            guider.sample = orig_sample
+            if inherited_sample:
+                del guider.sample
+            else:
+                guider.sample = orig_sample
         if restore_tiles is not None:
             restore_tiles()
         if callable(after_shift):

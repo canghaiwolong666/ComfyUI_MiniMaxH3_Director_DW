@@ -874,6 +874,8 @@ def apply_segment_refine(
     shift_audio: float,
     on_phase: PhaseCallback | None = None,
     on_step_preview: StepPreviewCallback | None = None,
+    on_step_state=None,
+    on_failure=None,
     first_pass_images: torch.Tensor | None = None,
     trim_frames: int = 0,
     on_pass: RefinePassCallback | None = None,
@@ -1115,6 +1117,7 @@ def apply_segment_refine(
                 denoise=1.0,
                 on_phase=None,
                 on_step_preview=on_step_preview,
+                on_step_state=on_step_state,
                 preview_every=-1,
                 phase_name="refine",
                 sigmas=sigma_list,
@@ -1140,6 +1143,8 @@ def apply_segment_refine(
             on_phase("refine", 1)
         return work, "refine " + ", ".join(note_parts)
     except Exception as exc:
+        if on_failure is not None:
+            on_failure(exc)
         log.warning(
             "Segment %s refine failed (%s); keeping %s.",
             int(getattr(seg, "index", 0)) + 1,

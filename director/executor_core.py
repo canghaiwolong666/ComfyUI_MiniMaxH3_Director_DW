@@ -54,7 +54,7 @@ from .plan import (
     refs_to_kwargs_for_context,
     validate_audio_tags,
 )
-from .progress import report_director_finish, report_director_progress, report_director_segment_preview
+from .progress import DirectorProgress, report_director_finish, report_director_segment_preview
 from .h3_motion_context import (
     DEFAULT_AUDIO_CONTEXT_FRAMES,
     apply_motion_context,
@@ -459,6 +459,7 @@ def execute_director_plan_core(
     clear_vram_before_face_refine: bool = False,
     clear_vram_before_decode: bool | None = None,
     export_pre_face_refine: bool = False,
+    progress: DirectorProgress | None = None,
 ) -> tuple[
     torch.Tensor,
     list[torch.Tensor],
@@ -475,6 +476,9 @@ def execute_director_plan_core(
     # 缓存目录 key：填了「缓存文件夹名」用 <名字>_<节点id>，留空则只有节点 id（老工作流行为不变）。
     # 进度上报必须继续用真实节点 id —— 前端是按画布节点 id 认进度条的。
     progress_node_id = node_id
+    standalone = progress is None
+    if standalone:
+        progress = DirectorProgress(node_id)
     node_id = resolve_segment_cache_key(cache_name, node_id)
     plan.sample_seed = int(seed)
     plan.sample_cfg = float(cfg)
@@ -668,6 +672,11 @@ def execute_director_plan_core(
             )
 
         ui_idx = seg.timeline_index
+        progress.segment(
+            memory, segment_index=progress_index, segment_total=seg_total,
+            frames_label=frames_label(seg), task_key=seg.task_key,
+            timeline_segment_index=ui_idx, timeline_segment_total=timeline_seg_total,
+        )
         seg_model = model
         seg_lora_label = describe_lora_rows(getattr(seg, "loras", None))
         if seg_lora_label:
@@ -696,18 +705,6 @@ def execute_director_plan_core(
         skip_first_sample = pre_cache is not None
         hold_after_first = confirm_first and will_refine and not skip_first_sample
         held_for_confirmation = held_for_confirmation or hold_after_first
-        meta = {
-            "frames_label": frames_label(seg),
-            "task_key": seg.task_key,
-            "timeline_segment_index": ui_idx,
-            "timeline_segment_total": timeline_seg_total,
-        }
-
-        report_director_progress(
-            progress_node_id, segment_index=progress_index, segment_total=seg_total,
-            phase="prepare", phase_value=0, phase_max=1, **meta,
-        )
-
         target_len = max(1, int(seg.frame_count or plan.total_frames or 124))
         raw_clip = resolve_segment_raw_clip(plan, seg)
 
@@ -843,15 +840,9 @@ def execute_director_plan_core(
         # H3 patchify requires W/H multiples of 32 (VAE÷16 then 2×2).
         assert_minimax_canvas(ctx_w, ctx_h)
 
-        report_director_progress(
-            progress_node_id, segment_index=progress_index, segment_total=seg_total,
-            phase="prepare", phase_value=1, phase_max=1, **meta,
-        )
+        progress.phase("prepare", 1)
 
-        report_director_progress(
-            progress_node_id, segment_index=progress_index, segment_total=seg_total,
-            phase="context_encode", phase_value=0, phase_max=1, **meta,
-        )
+        progress.phase("context_encode", 0, stage="inputs")
 
         input_start = time.perf_counter()
         # Stock official inputs first (refs / source video / keyframes).
@@ -888,7 +879,7 @@ def execute_director_plan_core(
             raise ValueError("r2v/v2v/rv2v / reference conditioning requires audio_vae input.")
 
         input_s = time.perf_counter() - input_start
-        memory.observe()
+        progress.begin("conditioning")
         # Always build via official MiniMaxH3ImageToVideo / ReferenceToVideo.
         t_cond = time.perf_counter()
         positive, negative, latent, task_hint = run_minimax_conditioning(
@@ -913,7 +904,7 @@ def execute_director_plan_core(
             from .ling_guides import inject_guides
             positive = inject_guides(seg, positive, latent, vae, ctx_w, ctx_h, sample_len)
         cond_s = time.perf_counter() - t_cond
-        memory.observe()
+        progress.begin("context")
 
         from .semantic_bridge import apply_semantic_bridge
 
@@ -1180,24 +1171,21 @@ def execute_director_plan_core(
                 )
             )
 
-        report_director_progress(
-            progress_node_id, segment_index=progress_index, segment_total=seg_total,
-            phase="context_encode", phase_value=1, phase_max=1, **meta,
-        )
+        progress.phase("context_encode", 1)
 
+        progress.begin("prepare_sample")
         before_sample_s = 0.0
         if clear_vram_between_segments and seg_total > 1:
             cleanup_start = time.perf_counter()
             cleanup_segment_vram(enabled=True, unload_models=True)
             before_sample_s = time.perf_counter() - cleanup_start
 
-        def _report_sample_phase(phase: str, value: float) -> None:
-            report_director_progress(
-                progress_node_id, segment_index=progress_index, segment_total=seg_total,
-                phase=phase, phase_value=value, phase_max=1, **meta,
-            )
-
         last_preview = 0.0
+        def _report_step(step: int, total_steps: int, x0) -> None:
+            progress.sampled(step, total_steps)
+            if live_tae_preview:
+                _report_step_preview(step, total_steps, x0)
+
         def _report_step_preview(step: int, total_steps: int, x0) -> None:
             nonlocal last_preview
             now = time.monotonic()
@@ -1275,8 +1263,8 @@ def execute_director_plan_core(
                 shift_video=shift_video,
                 shift_audio=shift_audio,
                 sigmas=first_pass_sigmas,
-                on_phase=_report_sample_phase,
-                on_step_preview=_report_step_preview if live_tae_preview else None,
+                on_phase=progress.phase,
+                on_step_preview=_report_step,
                 preview_every=1,
                 after_shift=after_shift,
                 shift_cache=shift_cache,
@@ -1310,15 +1298,15 @@ def execute_director_plan_core(
                 shift_video=shift_video,
                 shift_audio=shift_audio,
                 sigmas=first_pass_sigmas,
-                on_phase=_report_sample_phase,
-                on_step_preview=_report_step_preview if live_tae_preview else None,
+                on_phase=progress.phase,
+                on_step_preview=_report_step,
                 preview_every=1,
                 after_shift=after_shift,
                 shift_cache=shift_cache,
             )
 
         sample_s = 0.0 if skip_first_sample else time.perf_counter() - t_sample
-        memory.observe()
+        progress.begin("first_pass_output")
         first_pass_samples = samples
         completed_first_pass_av[seg.index] = first_pass_samples
         first_pass_gpu = None
@@ -1332,15 +1320,14 @@ def execute_director_plan_core(
                     first_pass_gpu = pre_export
             else:
                 try:
-                    report_director_progress(
-                        progress_node_id, segment_index=progress_index, segment_total=seg_total,
-                        phase="decode", phase_value=0, phase_max=1, **meta,
-                    )
+                    progress.phase("decode", 0)
                     first_pass_gpu, _ = _decode_av_latent(
                         samples, vae, audio_vae, decode_audio=False,
                     )
                     pre_export = first_pass_gpu.detach().cpu().float()
+                    progress.end()
                 except Exception as exc:
+                    progress.failed(exc)
                     log.warning(
                         "Segment %s first-pass decode for images_pre_refine failed (%s).",
                         ui_idx + 1,
@@ -1374,6 +1361,7 @@ def execute_director_plan_core(
             keep_tail=bool(getattr(plan, "continuity_keep_tail", True)),
         )
         if (will_refine or continuity_active or run_face_refine or selflift_enabled(plan)) and not skip_first_sample:
+            progress.begin("first_pass_cache")
             save_first_pass_cache(
                 node_id,
                 seg,
@@ -1396,10 +1384,7 @@ def execute_director_plan_core(
                 return
             suffix = f"p{int(pass_i)}"
             try:
-                report_director_progress(
-                    progress_node_id, segment_index=progress_index, segment_total=seg_total,
-                    phase="decode", phase_value=0, phase_max=1, **meta,
-                )
+                progress.phase("decode", 0)
                 decoded_p, audio_p = _decode_av_latent(
                     latent, vae, audio_vae, decode_audio=decode_audio,
                 )
@@ -1426,7 +1411,9 @@ def execute_director_plan_core(
                         f"Segment {ui_idx + 1}/{timeline_seg_total}: "
                         f"{mp4_export_kind(path)} saved → {path}"
                     )
+                progress.end()
             except Exception as exc:
+                progress.failed(exc)
                 log.warning(
                     "Segment %s refine pass %d mp4 export failed (%s).",
                     ui_idx + 1,
@@ -1436,6 +1423,7 @@ def execute_director_plan_core(
 
         refine_s = 0.0
         if run_refine:
+            progress.begin("prepare_refine")
             refine_start = time.perf_counter()
             samples, refine_note = apply_segment_refine(
                 plan,
@@ -1453,8 +1441,10 @@ def execute_director_plan_core(
                 scheduler=scheduler,
                 shift_video=shift_video,
                 shift_audio=shift_audio,
-                on_phase=_report_sample_phase,
+                on_phase=progress.phase,
                 on_step_preview=_report_step_preview if live_tae_preview else None,
+                on_step_state=lambda step, total, *_: progress.sampled(step, total),
+                on_failure=progress.failed,
                 first_pass_images=upscale_frames,
                 trim_frames=trim_frames,
                 on_pass=_export_refine_pass if mp4_run_dir is not None else None,
@@ -1464,7 +1454,7 @@ def execute_director_plan_core(
                 shift_cache=shift_cache,
             )
             refine_s = time.perf_counter() - refine_start
-            memory.observe()
+            progress.end()
         elif hold_after_first:
             refine_note = (
                 f"先确认一采（已缓存 seed={int(getattr(plan, 'sample_seed', seed) or seed)}，未二采；"
@@ -1477,6 +1467,7 @@ def execute_director_plan_core(
         if first_pass_gpu is not None:
             del first_pass_gpu
             first_pass_gpu = None
+        progress.begin("prepare_decode")
         clean_s = 0.0
 
         # 采样 → 解码之间缺一个显存交接点：AV latent 已经算完，DiT 权重不再参与
@@ -1498,10 +1489,7 @@ def execute_director_plan_core(
                 f"VRAM cleanup before decode (free +{freed_gb:.2f} GiB, {clean_s:.1f}s)"
             )
 
-        report_director_progress(
-            progress_node_id, segment_index=progress_index, segment_total=seg_total,
-            phase="decode", phase_value=0, phase_max=1, **meta,
-        )
+        progress.phase("decode", 0)
         t_decode = time.perf_counter()
         decoded, audio_dict = _decode_av_latent(
             samples, vae, audio_vae, decode_audio=decode_audio,
@@ -1522,11 +1510,9 @@ def execute_director_plan_core(
             export_len=export_len,
             plan=plan,
         )
-        report_director_progress(
-            progress_node_id, segment_index=progress_index, segment_total=seg_total,
-            phase="decode", phase_value=1, phase_max=1, **meta,
-        )
+        progress.phase("decode", 1)
 
+        progress.begin("postprocess")
         chunk = decoded
         if getattr(chunk, "device", None) is not None and chunk.device.type != "cpu":
             chunk = chunk.cpu()
@@ -1565,9 +1551,9 @@ def execute_director_plan_core(
         if hold_after_first and pre_chunk is chunk:
             pre_chunk = chunk.clone()
         decode_s = time.perf_counter() - t_decode
-        memory.observe()
         pre_face_chunk = chunk
         if run_face_refine and not hold_after_first:
+            progress.begin("face_refine")
             if clear_vram_before_face_refine:
                 cleanup_segment_vram(enabled=True, unload_models=True)
                 reports.append(
@@ -1642,6 +1628,7 @@ def execute_director_plan_core(
             if not run_refine:
                 pre_chunk = chunk
         if relay_vsr_enabled(plan) and not hold_after_first:
+            progress.begin("vsr")
             cleanup_segment_vram(enabled=True, unload_models=True)
             from .relay_vsr.sample import apply_segment_relay_vsr
 
@@ -1671,6 +1658,7 @@ def execute_director_plan_core(
         )
         t_cache = time.perf_counter()
         if write_cache:
+            progress.begin("cache")
             save_segment_cache(
                 node_id,
                 seg,
@@ -1681,6 +1669,7 @@ def execute_director_plan_core(
                 audio=audio_dict if isinstance(audio_dict, dict) else None,
             )
         cache_s = time.perf_counter() - t_cache
+        progress.begin("output")
         completed_outputs[seg.index] = chunk
         completed_pre_refine[seg.index] = pre_chunk
         completed_pre_face[seg.index] = pre_face_chunk
@@ -1736,7 +1725,8 @@ def execute_director_plan_core(
             f"cache={'skipped' if not write_cache else f'{cache_s:.1f}s'} "
             f"cleanup={boundary_cleanup}"
         )
-        memory.observe()
+        progress.end()
+        progress.completed_segments += 1
         reports.append(
             f"Segment {ui_idx + 1} stages: inputs={input_s:.3f}s first_cache={int(skip_first_sample)} "
             f"refine={refine_s:.3f}s pre_sample_gc={before_sample_s:.3f}s pre_decode_gc={clean_s:.3f}s "
@@ -1927,7 +1917,7 @@ def execute_director_plan_core(
     if not output_chunks and not segment_outputs:
         raise ValueError("Director plan produced no segments.")
 
-    report_director_finish(progress_node_id, seg_total)
+    progress.begin("finalize")
     export_chunks = output_chunks if output_chunks else segment_outputs
     export_pre_chunks = output_pre_chunks if output_pre_chunks else segment_pre_refine
     export_pre_face_chunks = (
@@ -2058,6 +2048,9 @@ def execute_director_plan_core(
     shift_cache.clear()
     if clear_vram_between_segments:
         cleanup_segment_vram(enabled=True, unload_models=False)
+    if standalone:
+        progress.end()
+        report_director_finish(progress_node_id, seg_total)
     return (
         combined,
         segment_outputs,

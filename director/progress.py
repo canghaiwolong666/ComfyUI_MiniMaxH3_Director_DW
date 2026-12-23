@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 
 log = logging.getLogger("ComfyUI-MiniMaxH3-Director.director")
 
@@ -27,6 +29,115 @@ PHASE_LABELS = {
 }
 
 
+def _prompt_id(node_id):
+    try:
+        from comfy_execution.utils import get_executing_context
+        context = get_executing_context()
+        if context and context.prompt_id and str(context.node_id) == str(node_id):
+            return str(context.prompt_id)
+    except Exception:
+        pass
+    return None
+
+
+class DirectorProgress:
+    """One execution only. Never retain preview tensors or use GPU synchronization."""
+
+    def __init__(self, node_id):
+        self.node_id = node_id
+        self.prompt_id = _prompt_id(node_id)
+        self.meta = {}
+        self.memory = None
+        self.stage = self.phase_name = None
+        self.started = self.phase_started = time.perf_counter()
+        self.completed = {}
+        self.step = self.total_steps = 0
+        self.completed_segments = 0
+
+    def _log(self, status, *, error=None):
+        try:
+            now = time.perf_counter()
+            fields = dict(
+                prompt_id=self.prompt_id, node_id=self.node_id,
+                segment=self.meta.get("timeline_segment_index", -1) + 1,
+                segment_total=self.meta.get("timeline_segment_total", 0),
+                stage=self.stage or "between_stages", status=status,
+                elapsed_ms=0 if status == "start" else round((now - self.started) * 1000),
+            )
+            if self.step:
+                fields.update(step=self.step, total_steps=self.total_steps)
+            if error is not None:
+                fields.update(error_type=type(error).__name__, completed_ms=self.completed,
+                              completed_segments=self.completed_segments)
+            if self.memory is not None and (status not in {"start", "step"} or self.step == 1):
+                fields.update(self.memory.observe())
+            log.info("H3 stage %s", json.dumps(fields, separators=(",", ":")))
+            return fields["elapsed_ms"]
+        except Exception:
+            # A telemetry failure must never replace a generation result or an interrupt.
+            return 0
+
+    def begin(self, stage):
+        self.end()
+        self.stage = stage
+        self.step = self.total_steps = 0
+        self.started = self.last_step_log = time.perf_counter()
+        self._log("start")
+
+    def end(self):
+        if self.stage:
+            elapsed = self._log("end")
+            self.completed[self.stage] = self.completed.get(self.stage, 0) + elapsed
+            self.stage = None
+            self.step = 0
+            self.started = time.perf_counter()
+
+    def failed(self, exc):
+        interrupted = isinstance(exc, KeyboardInterrupt) or type(exc).__name__ == "InterruptProcessingException"
+        self._log("interrupted" if interrupted else "failed", error=exc)
+        self.stage = None
+
+    def segment(self, memory, **meta):
+        self.end()
+        self.meta = meta
+        self.memory = memory
+        self.completed.clear()
+        self.phase_name = None
+        self.phase("prepare", 0)
+
+    def phase(self, phase, value, *, stage=None):
+        # Upscale sends repeated 0/1 frame boundaries. Each refine pass has its
+        # own fractional start and its own sampler (step count resets).
+        stage = stage or phase
+        if value < 1 and (self.stage != stage or phase == "refine"):
+            self.begin(stage)
+            self.phase_started = self.started
+        elapsed = 0
+        if self.phase_name == phase:
+            elapsed = round((time.perf_counter() - self.phase_started) * 1000)
+            if value >= 1:
+                self.end()
+        self.phase_name = phase
+        self.phase_value = value
+        report_director_progress(self.node_id, phase=phase, phase_value=value,
+                                 elapsed_ms=elapsed, **self.meta)
+
+    def sampled(self, step, total_steps):
+        # The native callback is zero-based and runs after a denoising step.
+        self.step, self.total_steps = int(step) + 1, int(total_steps)
+        now = time.perf_counter()
+        if self.step not in (1, self.total_steps) and now - self.last_step_log < 1:
+            return
+        self.last_step_log = now
+        self._log("step")
+        value = self.phase_value if self.phase_name == "refine" else self.step / max(1, self.total_steps)
+        report_director_progress(
+            self.node_id, phase=self.phase_name, phase_value=value,
+            step=self.step, total_steps=self.total_steps,
+            elapsed_ms=round((now - self.phase_started) * 1000), **self.meta,
+        )
+
+
 def _phase_index(phase: str) -> int:
     try:
         return DIRECTOR_PHASES.index(phase)
@@ -44,6 +155,9 @@ def report_director_progress(
     phase_max: float = 1,
     frames_label: str = "",
     task_key: str = "",
+    elapsed_ms: int = 0,
+    step: int | None = None,
+    total_steps: int | None = None,
     timeline_segment_index: int | None = None,
     timeline_segment_total: int | None = None,
 ) -> None:
@@ -90,7 +204,13 @@ def report_director_progress(
         "remaining_segments": remaining_segments,
         "frames_label": frames_label,
         "task_key": task_key,
+        "elapsed_ms": elapsed_ms,
     }
+    prompt_id = _prompt_id(node_id)
+    if prompt_id:
+        payload["prompt_id"] = prompt_id
+    if step is not None:
+        payload.update(step=step, total_steps=total_steps)
 
     try:
         from server import PromptServer
@@ -98,10 +218,14 @@ def report_director_progress(
         srv = PromptServer.instance
         if srv:
             srv.send_sync("minimax_director_progress", payload, srv.client_id)
-            srv.send_progress_text("", str(node_id))
+            if step is None:
+                srv.send_progress_text("", str(node_id))
     except Exception as exc:
         log.debug("Director progress send skipped: %s", exc)
 
+    # Sampler callbacks already drive ComfyUI native progress.
+    if step is not None:
+        return
     try:
         from comfy_execution.progress import get_progress_state
 
@@ -150,13 +274,9 @@ def report_director_segment_preview(
 
         srv = PromptServer.instance
         if srv and srv.client_id:
-            try:
-                from comfy_execution.utils import get_executing_context
-                context = get_executing_context()
-                if context and str(context.node_id) == str(node_id):
-                    payload["prompt_id"] = str(context.prompt_id)
-            except ImportError:
-                pass
+            prompt_id = _prompt_id(node_id)
+            if prompt_id:
+                payload["prompt_id"] = prompt_id
             srv.send_sync("minimax_director_preview", payload, srv.client_id)
     except Exception as exc:
         log.debug("Director preview send skipped: %s", exc)
