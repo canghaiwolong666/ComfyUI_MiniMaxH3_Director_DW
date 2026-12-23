@@ -540,7 +540,7 @@ def build_gen_director_plan(
                 global_task_key=task_key,
             )
             seg_task_key_preview = resolve_task_key(seg_task)
-            local_prompt = (seg_data.get("prompt") or "").strip()
+            local_prompt = seg_data.get("prompt") or ""
             # t2v mode: one shared prompt. Mixed: t2v and r2v each have their own.
             # Mixed i2v / fl2v ignore both. t2v never merges reference media.
             if task_key == "mixed":
@@ -612,14 +612,13 @@ def build_gen_director_plan(
             else:
                 seg_ref_audios = local_audios
             if seg_task_key == "r2v":
-                seg_len = max(5, int(end) - int(start))
                 raw_vids = list(seg_data.get("refVideos") or seg_data.get("ref_videos") or [])
                 # Backward compat: single referenceVideo → slot 0
                 legacy = seg_data.get("referenceVideo") or seg_data.get("reference_video") or {}
                 if isinstance(legacy, dict) and (legacy.get("videoFile") or legacy.get("fileName")):
                     if not any(int(v.get("index", v.get("slot", -1))) == 0 for v in raw_vids if isinstance(v, dict)):
                         raw_vids = [{"index": 0, **legacy}, *list(raw_vids or [])]
-                local_videos = _load_ref_videos(raw_vids, timeline, seg_len)
+                local_videos = _load_ref_videos(raw_vids)
                 if common_enabled:
                     common_vids = list(
                         global_block.get("refVideos") or global_block.get("ref_videos") or []
@@ -639,7 +638,7 @@ def build_gen_director_plan(
                         ):
                             common_vids = [{"index": 0, **g_legacy}, *common_vids]
                     common_videos = (
-                        _load_ref_videos(common_vids, timeline, seg_len) if common_vids else []
+                        _load_ref_videos(common_vids) if common_vids else []
                     )
                     seg_ref_videos = merge_indexed_refs(common_videos, local_videos)
                 else:

@@ -100,7 +100,7 @@ def _log_inventory(tag: str, models) -> None:
     log.info("MiniMax H3 Director: %s — resident: %s", tag, ", ".join(parts))
 
 
-def cleanup_before_decode(*, enabled: bool = True) -> float:
+def cleanup_before_decode(*, enabled: bool = True, target_model=None) -> float:
     """Unload only the diffusion model (DiT) before the video VAE decode.
 
     Why: MiniMax H3 DiT is large enough to fill a 12 GB card on its own. When
@@ -129,7 +129,8 @@ def cleanup_before_decode(*, enabled: bool = True) -> float:
         keep_loaded = []
         dit_slots = 0
         for cur in models:
-            if _patcher_is_diffusion(getattr(cur, "model", None)):
+            patcher = getattr(cur, "model", None)
+            if _patcher_is_diffusion(patcher) and (target_model is None or patcher.model is target_model):
                 dit_slots += 1
                 continue
             keep_loaded.append(cur)

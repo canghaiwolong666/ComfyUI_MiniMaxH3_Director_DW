@@ -194,7 +194,7 @@ class SegmentRefVideo:
     """Standalone reference video for MiniMax ``<Video N>`` (index 0-based)."""
 
     index: int
-    tensor: torch.Tensor
+    tensor: torch.Tensor | None  # External groups supply tensors. File inputs stay lazy.
     video_file: str = ""
     meta: dict = field(default_factory=dict)
 
@@ -525,45 +525,15 @@ def ref_audios_to_dict(
     return ref_audios_dict(items)
 
 
-def usable_ref_audio_indices(
-    audios: list[SegmentRefAudio] | None,
-    *,
-    cache: dict | None = None,
-) -> list[int]:
-    """Decode file-backed slots and return indices that actually have PCM."""
-    out: list[int] = []
-    for item in audios or []:
-        if item is None:
-            continue
-        idx = int(getattr(item, "index", 0))
-        audio = ensure_ref_audio_pcm(item, cache=cache)
-        if isinstance(audio, dict) and audio.get("waveform") is not None:
-            out.append(idx)
-            continue
-        log.warning(
-            "Reference audio slot %s dropped (decode failed or empty); "
-            "<Audio %s> will not be sent to the model.",
-            idx + 1,
-            idx + 1,
-        )
-    return out
-
-
-_AUDIO_PROMPT_TAG_RE = re.compile(r"<\s*Audio\s+(\d+)\s*>", re.IGNORECASE)
-
-
-def drop_unusable_audio_prompt_tags(prompt: str, keep_indices: list[int] | set[int]) -> str:
-    """Remove ``<Audio N>`` tags whose slot did not decode, to avoid silent timbre shift."""
-    keep = {int(i) for i in keep_indices}
-
-    def _keep_or_drop(match: re.Match[str]) -> str:
-        slot = int(match.group(1)) - 1
-        return match.group(0) if slot in keep else ""
-
-    text = _AUDIO_PROMPT_TAG_RE.sub(_keep_or_drop, prompt or "")
-    text = re.sub(r"[ \t]{2,}", " ", text)
-    text = re.sub(r" *\n *", "\n", text)
-    return text.strip()
+def validate_audio_tags(prompt: str, ref_audios: dict | None) -> None:
+    """An unavailable audio input must not silently change text or shift speaker ordinals."""
+    tags = {int(n) - 1 for n in re.findall(r"<\s*Audio\s+(\d+)\s*>", prompt, re.IGNORECASE)}
+    if not tags:
+        return
+    decoded = ref_audios or {}
+    for index in tags:
+        if index < 0 or index >= len(decoded) or f"ref_audio_{index}" not in decoded:
+            raise ValueError(f"Missing reference for <Audio {index + 1}>")
 
 
 def _ref_video_entry_has_file(item: dict | None) -> bool:
@@ -572,12 +542,8 @@ def _ref_video_entry_has_file(item: dict | None) -> bool:
     return bool((item.get("videoFile") or item.get("fileName") or "").strip())
 
 
-def _load_ref_videos(
-    video_list: list[dict],
-    timeline: dict,
-    num_frames: int,
-) -> list[SegmentRefVideo]:
-    """Load up to 3 standalone reference videos for r2v / ReferenceToVideo."""
+def _load_ref_videos(video_list: list[dict]) -> list[SegmentRefVideo]:
+    """Keep only slot metadata until the selected segment actually runs."""
     out: list[SegmentRefVideo] = []
     for item in video_list or []:
         if not isinstance(item, dict) or not _ref_video_entry_has_file(item):
@@ -585,44 +551,31 @@ def _load_ref_videos(
         index = int(item.get("index", item.get("slot", len(out))))
         if index < 0 or index >= MAX_REFERENCE_VIDEOS:
             continue
-        try:
-            tensor = load_reference_video_clip(item, timeline, num_frames, start_frame=0)
-        except Exception as exc:
-            log.warning("Failed to load reference video slot %s: %s", index, exc)
-            continue
-        if tensor is None or tensor.numel() <= 0:
-            continue
         rel = str(item.get("videoFile") or item.get("fileName") or "").strip()
-        out.append(SegmentRefVideo(index=index, tensor=tensor, video_file=rel, meta=dict(item)))
+        out.append(SegmentRefVideo(index=index, tensor=None, video_file=rel, meta=dict(item)))
     return sorted(out, key=lambda v: v.index)
 
 
-def ref_videos_to_dict(videos: list[SegmentRefVideo]) -> dict | None:
-    return ref_videos_dict([(v.index, v.tensor) for v in videos])
-
-
-def reinforce_r2v_prompt(
-    prompt: str,
-    *,
-    ref_indices: list[int] | None = None,
-    video_indices: list[int] | None = None,
-    audio_indices: list[int] | None = None,
-) -> str:
-    """Remind <Picture N> / <Video K> / <Audio J> when tags are missing (r2v batch)."""
-    text = (prompt or "").strip() or "Generate a cinematic scene."
-    pic_indices = sorted({int(i) for i in (ref_indices or []) if int(i) >= 0})
-    vid_indices = sorted({int(i) for i in (video_indices or []) if int(i) >= 0})
-    aud_indices = sorted({int(i) for i in (audio_indices or []) if int(i) >= 0})
-    prefix_parts: list[str] = []
-    if pic_indices and "<Picture" not in text and "<picture" not in text:
-        prefix_parts.append(" ".join(f"<Picture {i + 1}>" for i in pic_indices))
-    if vid_indices and "<Video" not in text and "<video" not in text:
-        prefix_parts.append(" ".join(f"<Video {i + 1}>" for i in vid_indices))
-    if aud_indices and "<Audio" not in text and "<audio" not in text:
-        prefix_parts.append(" ".join(f"<Audio {i + 1}>" for i in aud_indices))
-    if not prefix_parts:
-        return text
-    return f"{' '.join(prefix_parts)} {text}"
+def ref_videos_to_dict(videos: list[SegmentRefVideo], timeline: dict, num_frames: int) -> dict | None:
+    # Reuse an identical source within this segment without merging prompt slots.
+    decoded = {}
+    pairs = []
+    for video in videos:
+        tensor = video.tensor
+        if tensor is None:
+            meta = video.meta
+            key = (video.video_file, meta.get("subfolder"), meta.get("type"),
+                   meta.get("storageWidth"), meta.get("storageHeight"))
+            if key not in decoded:
+                try:
+                    decoded[key] = load_reference_video_clip(meta, timeline, num_frames)
+                except Exception as exc:
+                    raise ValueError(f"H3 视频参考 {video.index + 1} 读取失败：{exc}") from exc
+            tensor = decoded[key]
+        if tensor is None or not tensor.numel():
+            raise ValueError(f"H3 视频参考 {video.index + 1} 没有可用画面")
+        pairs.append((video.index, tensor))
+    return ref_videos_dict(pairs)
 
 
 def _segment_ranges_from_timeline(timeline: dict, total: int) -> list[tuple[int, int, dict]]:
@@ -894,7 +847,7 @@ def build_director_plan(
             use_global = True
         else:
             use_global = False
-            seg_prompt = (seg_data.get("prompt") or "").strip() or prompt
+            seg_prompt = (seg_data.get("prompt") or "") or prompt
             seg_task = seg_data.get("taskType") or seg_data.get("task_type") or task_type
             # Segment mode: only this segment's refs — never inherit global.refs / refAudios.
             seg_refs = _load_refs(seg_data.get("refs") or [])
@@ -1025,36 +978,6 @@ def segment_refs_for_context(task_key: str, refs: list[SegmentRef]) -> list[Segm
 
 def refs_to_kwargs(refs: list[SegmentRef]) -> dict[str, torch.Tensor]:
     return {f"{REF_IMAGE_KEY_PREFIX}{ref.index}": ref.tensor for ref in refs}
-
-
-def reinforce_v2v_prompt(prompt: str) -> str:
-    """Ensure MiniMax ReferenceToVideo sees an explicit <Video 1> tag for source edit."""
-    text = (prompt or "").strip()
-    if not text:
-        return "Edit <Video 1>."
-    if "<Video" in text or "<video" in text:
-        return text
-    return f"<Video 1> {text}"
-
-
-def reinforce_rv2v_prompt(
-    prompt: str,
-    *,
-    ref_indices: list[int] | None = None,
-    audio_indices: list[int] | None = None,
-) -> str:
-    """Source <Video 1> + remind <Picture N> / <Audio J> when tags are missing."""
-    text = reinforce_v2v_prompt(prompt)
-    pic_indices = sorted({int(i) for i in (ref_indices or []) if int(i) >= 0})
-    aud_indices = sorted({int(i) for i in (audio_indices or []) if int(i) >= 0})
-    prefix_parts: list[str] = []
-    if pic_indices and "<Picture" not in text and "<picture" not in text:
-        prefix_parts.append(" ".join(f"<Picture {i + 1}>" for i in pic_indices))
-    if aud_indices and "<Audio" not in text and "<audio" not in text:
-        prefix_parts.append(" ".join(f"<Audio {i + 1}>" for i in aud_indices))
-    if not prefix_parts:
-        return text
-    return f"{' '.join(prefix_parts)} {text}"
 
 
 def reference_video_for_segment(plan: DirectorPlan, seg: SegmentPlan, num_frames: int) -> torch.Tensor | None:

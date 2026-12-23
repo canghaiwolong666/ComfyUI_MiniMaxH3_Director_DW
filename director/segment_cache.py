@@ -27,6 +27,7 @@ import folder_paths
 from ..lib.frames_ffv1 import FRAMES_SUFFIX, decode_frames_ffv1, encode_frames_ffv1
 from .h3_latent_continue import CONTINUE_PIPELINE_ID, clamp_seam_min_mask
 from .h3_motion_context import CONTINUITY_PIPELINE_ID, trim_context_prefix, trim_export_tail
+from .model_identity import segment_lora_identity
 from .plan import DirectorPlan, SegmentPlan, resolve_ref_image_size
 
 log = logging.getLogger("ComfyUI-MiniMaxH3-Director.director.cache")
@@ -61,6 +62,7 @@ GROUP_DERIVED_FP_KEYS = frozenset(
         "ref_video",
         "ref_video_start",
         "continuity_from_prev",
+        "continuity_inputs",
         "ref_image_size",
         SOURCE_VIDEO_FP_KEY,
     }
@@ -340,15 +342,66 @@ def _segment_identity_fingerprint(seg: SegmentPlan, plan: DirectorPlan) -> dict[
 
 
 
-def first_pass_cache_fingerprint(seg: SegmentPlan, plan: DirectorPlan) -> dict[str, Any]:
+def _disk_predecessor(root: Path, index: int) -> list:
+    """Identify an unselected predecessor by its persisted pin inputs."""
+    stem = f"seg_{index:04d}"
+    stamps = []
+    for suffix in (".meta.json", ".av.pt", ".handoff.json", ".audio.pt", ".pt", FRAMES_SUFFIX,
+                   ".pre.meta.json", ".pre.av.pt", ".pre.low.pt"):
+        try:
+            stat = (root / (stem + suffix)).stat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # An inaccessible input cannot be verified against a prior run.
+            return [uuid.uuid4().hex]
+        stamps.append([suffix, stat.st_size, stat.st_mtime_ns])
+    return stamps
+
+
+def first_pass_cache_fingerprint(
+    seg: SegmentPlan, plan: DirectorPlan, *, cache_root: Path | None = None
+) -> dict[str, Any]:
     """Exact-match key for first-pass AV latent. Refine knobs are excluded."""
     fp = _segment_identity_fingerprint(seg, plan)
+    if getattr(plan, "continuity_enabled", False) and getattr(plan, "segments", None):
+        # A reused first pass skips the motion pin. Only connected predecessors
+        # contribute to it; independent shots retain their own cache keys.
+        import hashlib
+        from .segment_continuity import is_continuity_active
+
+        current = seg
+        digest = None
+        selected = getattr(plan, "run_indices", None)
+        while is_continuity_active(plan, current):
+            previous = plan.segments[current.index - 1]
+            if previous.index != current.index - 1:
+                raise ValueError("Invalid continuity segment order")
+            if digest is None:
+                # v2 includes the previous segment's phase-aligned export length
+                # in the handoff. Older pins cannot replay that cut safely.
+                digest = hashlib.sha256(b"pin-v2")
+            if cache_root is not None and selected is not None and previous.index not in selected:
+                # Partial runs explicitly pin the existing render, even when the
+                # unselected timeline row has newer prompts or LoRA settings.
+                disk = _disk_predecessor(cache_root, previous.index)
+                digest.update(json.dumps(["disk", previous.index, disk]).encode())
+                break
+            source = _segment_identity_fingerprint(previous, plan)
+            source["segment_loras"] = segment_lora_identity(getattr(previous, "loras", None))
+            digest.update(json.dumps(source, sort_keys=True, separators=(",", ":")).encode())
+            current = previous
+        if digest is not None:
+            fp["continuity_inputs"] = digest.hexdigest()
     sigmas = getattr(plan, "sample_sigmas", None)
     linked = bool(sigmas) or bool(getattr(plan, "sample_sigmas_linked", False))
     fp.update({
         "kind": "first_pass",
+        "model_chain": getattr(plan, "sample_model_chain", None),
+        "segment_loras": segment_lora_identity(getattr(seg, "loras", None)),
+        "h3_attention": str(getattr(plan, "h3_attention", None) or "auto"),
         "seed": int(getattr(plan, "sample_seed", 0) or 0),
-        "cfg": round(float(getattr(plan, "sample_cfg", 1.0) or 1.0), 6),
+        "cfg": round(float(getattr(plan, "sample_cfg", 1.0)), 6),
         "sampler": str(getattr(plan, "sample_sampler", "") or ""),
         "shift_video": round(float(getattr(plan, "sample_shift_video", 12.0) or 12.0), 6),
         "shift_audio": round(float(getattr(plan, "sample_shift_audio", 3.0) or 3.0), 6),
@@ -521,7 +574,11 @@ def _drop_ffv1_frames(root: Path, idx: int, *, first_pass: bool) -> None:
     """Delete the FFV1 twin once a raw ``.pt`` payload is published."""
     path = _frames_path(root, idx, first_pass=first_pass)
     if path.is_file():
-        _safe_unlink(path)
+        removed = _safe_unlink(path)
+        # _load_frames prefers FFV1, so publishing this raw slot would read
+        # the previous render if a Windows file lock prevented removal.
+        if first_pass and not removed:
+            raise OSError(f"Old first-pass frame cache is locked: {path.name}")
 
 
 def _frames_codec(plan) -> str:
@@ -586,11 +643,15 @@ def save_segment_cache(
     try:
         payload = _frames_to_disk(tensor)
         _store_segment_frames(root, idx, payload, first_pass=False, plan=plan)
-        text = json.dumps(fp, ensure_ascii=False, sort_keys=True)
-        _write_via_temp(
-            meta_path,
-            lambda p: p.write_text(text, encoding="utf-8"),
-        )
+        # Re-trimming an unselected disk predecessor does not render the new
+        # timeline prompts. Keep its original identity for subsequent checks.
+        selected = getattr(plan, "run_indices", None)
+        if selected is None or idx in selected:
+            text = json.dumps(fp, ensure_ascii=False, sort_keys=True)
+            _write_via_temp(
+                meta_path,
+                lambda p: p.write_text(text, encoding="utf-8"),
+            )
         if av_latent is not None and isinstance(av_latent, dict) and "samples" in av_latent:
             cpu_latent = _av_latent_to_cpu(av_latent)
             _write_via_temp(latent_path, lambda p: torch.save(cpu_latent, p))
@@ -783,14 +844,15 @@ def load_first_pass_av_latent(
     if not latent_path.is_file():
         return None
     try:
-        if meta_path.is_file():
-            stored = json.loads(meta_path.read_text(encoding="utf-8"))
-            expected = first_pass_cache_fingerprint(seg, plan)
-            if stored != expected:
-                if _reject_source_stale(stored, expected, seg_index=idx, quiet=True):
-                    return None
-                if not allow_stale:
-                    return None
+        if not meta_path.is_file():
+            return None
+        stored = json.loads(meta_path.read_text(encoding="utf-8"))
+        expected = first_pass_cache_fingerprint(seg, plan, cache_root=root)
+        if stored != expected:
+            if _reject_source_stale(stored, expected, seg_index=idx, quiet=True):
+                return None
+            if not allow_stale:
+                return None
         payload = torch.load(latent_path, map_location="cpu", weights_only=False)
         if not isinstance(payload, dict) or "samples" not in payload:
             return None
@@ -819,14 +881,15 @@ def load_first_pass_low_carry(
     if not low_path.is_file():
         return None
     try:
-        if meta_path.is_file():
-            stored = json.loads(meta_path.read_text(encoding="utf-8"))
-            expected = first_pass_cache_fingerprint(seg, plan)
-            if stored != expected:
-                if _reject_source_stale(stored, expected, seg_index=idx, quiet=True):
-                    return None
-                if not allow_stale:
-                    return None
+        if not meta_path.is_file():
+            return None
+        stored = json.loads(meta_path.read_text(encoding="utf-8"))
+        expected = first_pass_cache_fingerprint(seg, plan, cache_root=root)
+        if stored != expected:
+            if _reject_source_stale(stored, expected, seg_index=idx, quiet=True):
+                return None
+            if not allow_stale:
+                return None
         payload = torch.load(low_path, map_location="cpu", weights_only=False)
         if not isinstance(payload, dict) or "samples" not in payload:
             return None
@@ -1007,7 +1070,7 @@ def save_first_pass_cache(
     root = _cache_root(node_id)
     if root is None:
         return
-    fp = first_pass_cache_fingerprint(seg, plan)
+    fp = first_pass_cache_fingerprint(seg, plan, cache_root=root)
     idx = seg.index
     meta_path = root / f"seg_{idx:04d}.pre.meta.json"
     latent_path = root / f"seg_{idx:04d}.pre.av.pt"
@@ -1015,9 +1078,11 @@ def save_first_pass_cache(
     low_path = root / f"seg_{idx:04d}.pre.low.pt"
     try:
         cpu_latent = _av_latent_to_cpu(av_latent)
-        _write_via_temp(latent_path, lambda p: torch.save(cpu_latent, p))
         text = json.dumps(fp, ensure_ascii=False, sort_keys=True)
-        _write_via_temp(meta_path, lambda p: p.write_text(text, encoding="utf-8"))
+        # Metadata commits a complete slot. Never expose the new latent with
+        # stale frames / trim metadata if decoding or a later write fails.
+        meta_path.unlink(missing_ok=True)
+        _write_via_temp(latent_path, lambda p: torch.save(cpu_latent, p))
         if handoff:
             _write_via_temp(
                 handoff_path,
@@ -1026,14 +1091,20 @@ def save_first_pass_cache(
                     encoding="utf-8",
                 ),
             )
+        else:
+            handoff_path.unlink(missing_ok=True)
         if isinstance(frames, torch.Tensor) and frames.numel() > 0:
             payload = _frames_to_disk(frames)
             _store_segment_frames(root, idx, payload, first_pass=True, plan=plan)
+        else:
+            _frames_path(root, idx, first_pass=True).unlink(missing_ok=True)
+            _legacy_frames_path(root, idx, first_pass=True).unlink(missing_ok=True)
         if isinstance(low_carry, dict) and "samples" in low_carry:
             cpu_low = _av_latent_to_cpu(low_carry)
             _write_via_temp(low_path, lambda p: torch.save(cpu_low, p))
-        elif low_path.is_file():
-            _safe_unlink(low_path)
+        else:
+            low_path.unlink(missing_ok=True)
+        _write_via_temp(meta_path, lambda p: p.write_text(text, encoding="utf-8"))
         log.debug(
             "Cached first-pass segment %d for node %s (seed=%s)",
             idx + 1,
@@ -1106,11 +1177,12 @@ def load_first_pass_frames_stale(
     if not _frames_exist(root, idx, first_pass=True):
         return None
     try:
-        if meta_path.is_file():
-            stored = json.loads(meta_path.read_text(encoding="utf-8"))
-            expected = first_pass_cache_fingerprint(seg, plan)
-            if _reject_source_stale(stored, expected, seg_index=idx, quiet=True):
-                return None
+        if not meta_path.is_file():
+            return None
+        stored = json.loads(meta_path.read_text(encoding="utf-8"))
+        expected = first_pass_cache_fingerprint(seg, plan, cache_root=root)
+        if _reject_source_stale(stored, expected, seg_index=idx, quiet=True):
+            return None
         frames = _load_frames(root, idx, first_pass=True)
         if frames is None:
             return None
@@ -1150,7 +1222,7 @@ def load_first_pass_cache(
         return None
     try:
         stored = json.loads(meta_path.read_text(encoding="utf-8"))
-        expected = first_pass_cache_fingerprint(seg, plan)
+        expected = first_pass_cache_fingerprint(seg, plan, cache_root=root)
         missing_external = (
             isinstance(stored, dict)
             and _plan_uses_external_groups(plan)
@@ -1184,6 +1256,8 @@ def load_first_pass_cache(
                     handoff = data
             except Exception:
                 handoff = {}
+        if "continuity_inputs" in expected and "previous_export_cut" not in handoff:
+            return None
         low_carry = None
         if low_path.is_file():
             try:
@@ -1709,7 +1783,7 @@ def inspect_first_pass_cache(
             except Exception as exc:
                 read_error = str(exc)
 
-        expected = first_pass_cache_fingerprint(seg, plan)
+        expected = first_pass_cache_fingerprint(seg, plan, cache_root=root)
         drop_first = _inspect_drop_keys(plan, first_pass=True)
         fp_match, fp_diff = _cmp_inspect_fingerprints(
             stored, expected, drop_keys=drop_first,

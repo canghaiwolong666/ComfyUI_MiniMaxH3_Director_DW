@@ -540,6 +540,7 @@ async def minimax_first_pass_cache_status(request):
     try:
         from .external_groups import external_witness_from_timeline_data
         from .plan import build_director_plan
+        from .model_identity import normalize_model_chain
         from .segment_cache import inspect_first_pass_cache
 
         plan = build_director_plan(
@@ -552,8 +553,10 @@ async def minimax_first_pass_cache_status(request):
             height=int(body.get("height") or 480),
             ref_max_size=int(body.get("ref_max_size") or 864),
         )
+        plan.sample_model_chain = normalize_model_chain(body.get("model_chain"))
+        plan.h3_attention = str(body.get("h3_attention") or "auto")
         plan.sample_seed = int(body.get("seed") or 0)
-        plan.sample_cfg = float(body.get("cfg") or 1.0)
+        plan.sample_cfg = float(body["cfg"] if body.get("cfg") is not None else 1.0)
         plan.sample_steps = int(body.get("steps") or 25)
         plan.sample_sampler = str(body.get("sampler") or "")
         plan.sample_scheduler = str(body.get("scheduler") or "")

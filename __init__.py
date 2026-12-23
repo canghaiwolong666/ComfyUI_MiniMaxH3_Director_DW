@@ -1,4 +1,3 @@
-from .nodes.reference_face import MiniMaxH3FaceRuns, MiniMaxH3FaceJoin
 """ComfyUI MiniMax H3 Director — timeline plugin for MiniMax-H3 AV generation.
 
 Based on ComfyUI official MiniMax H3 support (PR #15224 / #15228).
@@ -23,15 +22,14 @@ from .nodes.director_groups import (
 
 from .nodes.segment_outputs import MiniMaxH3SegmentFrames, MiniMaxH3SegmentAssemble
 
-from .nodes.reference_face import MiniMaxH3ReferenceFaceTrack, MiniMaxH3SegmentAudio, MiniMaxH3FaceAudio
+from .nodes.reference_face import MiniMaxH3ReferenceFaceTrack, MiniMaxH3SegmentAudio, MiniMaxH3FaceAudio, MiniMaxH3FaceRuns, MiniMaxH3FaceJoin
 
 NODE_CLASS_MAPPINGS = {
-    "MiniMaxH3FaceJoin": MiniMaxH3FaceJoin,
     "MiniMaxH3FaceRuns": MiniMaxH3FaceRuns,
+    "MiniMaxH3FaceJoin": MiniMaxH3FaceJoin,
     "MiniMaxH3ReferenceFaceTrack": MiniMaxH3ReferenceFaceTrack,
     "MiniMaxH3SegmentAudio": MiniMaxH3SegmentAudio,
     "MiniMaxH3FaceAudio": MiniMaxH3FaceAudio,
-
     "MiniMaxH3SegmentFrames": MiniMaxH3SegmentFrames,
     "MiniMaxH3SegmentAssemble": MiniMaxH3SegmentAssemble,
     "MiniMaxH3Director": MiniMaxH3Director,
@@ -63,7 +61,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MiniMaxH3DirectorPlannerConditioning": "LinG MiniMax H3 Director Planner Conditioning",
     "MiniMaxH3DirectorGroupImageToVideo": "LinG MiniMax H3 Director Group (Image to Video)",
     "MiniMaxH3DirectorGroupReferenceToVideo": "LinG MiniMax H3 Director Group (Reference to Video)",
-    "MiniMaxH3DirectorGroupsCombine": "LinG MiniMax H3 Director Groups Combine"
+    "MiniMaxH3DirectorGroupsCombine": "LinG MiniMax H3 Director Groups Combine",
 }
 
 WEB_DIRECTORY = "./web/js"

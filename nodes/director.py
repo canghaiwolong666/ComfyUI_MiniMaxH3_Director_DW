@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import time
+
 import comfy.samplers
+
+from ..director.runtime_policy import attention_choices, select_attention
 
 from ..director.executor_core import execute_director_plan_core
 from ..director.ling_guides import PROTOCOL, bind_guides, disk_signature
@@ -205,8 +209,9 @@ class MiniMaxH3Director:
                     },
                 ),
                 "spatial_protocol": (["off", PROTOCOL], {"default": "off", "tooltip": "LinG timed keyframes, supplied by timeline_data."}),
+                "h3_attention": (attention_choices(), {"default": "auto", "tooltip": "auto 沿用当前工作流与 ComfyUI 后端。其他选项仅作用于此导演台采样。"}),
             },
-            "hidden": {"unique_id": "UNIQUE_ID"},
+            "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT"},
         }
 
     @classmethod
@@ -332,17 +337,20 @@ class MiniMaxH3Director:
         clear_vram_between_segments=True,
         clear_vram_before_refine=False,
         clear_vram_before_face_refine=False,
-        clear_vram_before_decode=False,
+        clear_vram_before_decode=None,
         cache_frames_codec="raw",
         export_source_images=False,
         export_pre_face_refine=False,
         cache_name="",
         capture_segments=False,
         spatial_protocol="off",
+        h3_attention="auto",
+        prompt=None,
         **kwargs,
     ):
         del kwargs
 
+        prepare_start = time.perf_counter()
         plan = prepare_director_plan(
             timeline_data=timeline_data,
             task_type=task_type,
@@ -363,6 +371,12 @@ class MiniMaxH3Director:
         )
         bind_guides(plan, timeline_data, spatial_protocol, any(v is not None for v in (
             i2v_groups, r2v_groups, selflift, refine, face_refine, vsr)))
+        from ..director.model_identity import execution_model_chain
+
+        plan.sample_model_chain = execution_model_chain(prompt, unique_id, model)
+        plan.h3_attention = h3_attention
+        model = select_attention(model, h3_attention)
+        plan.prepare_seconds = time.perf_counter() - prepare_start
         plan.capture_segments = bool(capture_segments)
         codec = str(cache_frames_codec or "raw").strip().lower()
         plan.cache_frames_codec = "ffv1" if codec == "ffv1" else "raw"

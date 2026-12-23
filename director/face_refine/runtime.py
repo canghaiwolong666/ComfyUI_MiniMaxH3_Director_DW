@@ -97,7 +97,7 @@ def apply_segment_face_refine(
         clip=clip,
         vae=vae,
         audio_vae=audio_vae,
-        prompt=seg.prompt or plan.global_prompt or "a person, face close-up",
+        prompt=seg.prompt or plan.global_prompt or "",
         width=int(canvas_w),
         height=int(canvas_h),
         length=int(gen_len),

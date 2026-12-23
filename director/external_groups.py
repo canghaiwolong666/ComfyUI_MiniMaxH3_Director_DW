@@ -23,7 +23,6 @@ from .fl2v_timeline import (
     _build_fl2v_endpoint_source,
     _duration_to_minimax_frames,
     _unify_fl2v_pair_canvas,
-    reinforce_fl2v_prompt,
 )
 from .frame_align import minimax_align_frame_count
 
@@ -602,9 +601,6 @@ def build_plan_from_external_groups(
         _load_refs,
         concat_common_segment_prompt,
         merge_indexed_refs,
-        drop_unusable_audio_prompt_tags,
-        reinforce_r2v_prompt,
-        usable_ref_audio_indices,
     )
     from .segment_loras import normalize_lora_rows
 
@@ -669,7 +665,7 @@ def build_plan_from_external_groups(
     segments: list[SegmentPlan] = []
     cursor = 0
     for plan_idx, (src_index, g) in enumerate(all_indexed):
-        group_prompt = (g.get("prompt") or "").strip()
+        group_prompt = (g.get("prompt") or "")
         if family == "r2v" and common_enabled:
             prompt = concat_common_segment_prompt(fallback_prompt, group_prompt)
         else:
@@ -727,12 +723,6 @@ def build_plan_from_external_groups(
                     if start_img is not None
                     else None
                 )
-                if seg_task_key in {"fl2v", "i2v"}:
-                    prompt = reinforce_fl2v_prompt(
-                        prompt,
-                        has_end_frame=end_img is not None,
-                        has_start_frame=start_img is not None,
-                    )
 
             row = timeline_row_for_index(timeline, int(src_index))
             if not row and isinstance(g, dict):
@@ -797,14 +787,6 @@ def build_plan_from_external_groups(
                 SegmentRefAudio(index=int(idx), audio=aud, audio_file="")
                 for idx, aud in sorted((g.get("ref_video_audios") or {}).items())
             ]
-            audio_idxs = usable_ref_audio_indices(ref_audios)
-            prompt = drop_unusable_audio_prompt_tags(prompt, audio_idxs)
-            prompt = reinforce_r2v_prompt(
-                prompt,
-                ref_indices=[r.index for r in refs],
-                video_indices=[v.index for v in ref_videos],
-                audio_indices=audio_idxs,
-            )
             row = timeline_row_for_index(timeline, int(src_index))
             if not row and isinstance(g, dict):
                 row = g

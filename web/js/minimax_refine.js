@@ -378,6 +378,10 @@ function directorValue(node, name, fallback) {
 
 /** Fingerprint key → what the user actually changed. */
 const CACHE_DIFF_LABELS = {
+    model_chain: "主模型、上游 LoRA 或注意力后端",
+    segment_loras: "分段 LoRA",
+    continuity_inputs: "连续引导的前序片段",
+    h3_attention: "注意力后端",
     seed: "seed",
     start: "片段起点",
     end: "片段终点（时间范围变化）",
@@ -559,6 +563,42 @@ function sortDiffKeys(keys) {
     });
 }
 
+// Match the API prompt's downstream-to-upstream MODEL chain. Linked
+// widget values cannot be verified by a status request, so fail closed.
+function cacheModelChain(director) {
+    const rows = [];
+    const seen = new Set();
+    const graph = director.graph ?? app.graph ?? app.canvas?.graph;
+    let node = director;
+    while (node) {
+        if (seen.has(node.id)) return null;
+        seen.add(node.id);
+        const type = node.comfyClass || node.type;
+        const index = type === "Reroute" ? 0 : node.inputs?.findIndex((item) => item.name === "model");
+        if (index == null || index < 0 || node.inputs?.[index]?.link == null) break;
+        const id = node.inputs[index].link;
+        const link = graph?.links?.[id] ?? graph?._links?.[id];
+        node = node.getInputNode?.(index) ?? graph?.getNodeById?.(link?.origin_id);
+        if (!node) return null;
+        if (node.mode === 4 || (node.comfyClass || node.type) === "Reroute") continue;
+        if ((node.comfyClass || node.type) === "ModelAttentionBackend") {
+            if (node.inputs?.some((item) => item.name === "attention" && item.link != null)) return null;
+            rows.push({ kind: "attention", name: directorValue(node, "attention", "pytorch attention") });
+            continue;
+        }
+        const kind = ["unet_name", "ckpt_name", "lora_name"].find((key) => widgetByName(node, key));
+        if (!kind || node.inputs?.some((item) => item.link != null
+            && [kind, "strength_model", "weight_dtype"].includes(item.name))) return null;
+        rows.push({
+            kind,
+            name: directorValue(node, kind, ""),
+            strength: directorValue(node, "strength_model", 1),
+            weight_dtype: directorValue(node, "weight_dtype", undefined),
+        });
+    }
+    return rows;
+}
+
 function cacheStatusPayload(director, refine) {
     try {
         director?._minimaxEditor?._writeTimelineWidget?.();
@@ -576,6 +616,8 @@ function cacheStatusPayload(director, refine) {
             director,
             String(directorValue(director, "timeline_data", "")),
         ),
+        model_chain: cacheModelChain(director),
+        h3_attention: String(directorValue(director, "h3_attention", "auto")),
         task_type: String(directorValue(director, "task_type", "")),
         global_prompt: String(directorValue(director, "global_prompt", "")),
         total_frames: Number(directorValue(director, "total_frames", 124)),

@@ -12,6 +12,7 @@ import torch
 from ..lib.image_prep import assert_minimax_canvas, fit_canvas, fit_video_long_edge, limit_ref_image_dict
 from ..lib.task_modes import SUPPORTED_TASK_KEYS
 from ..nodes.conditioning import run_minimax_conditioning
+from .capture_storage import CaptureStorage
 from .core_sampling import ShiftedModelCache, sample_single_stage
 from .selflift.pack import (
     selflift_enabled,
@@ -51,11 +52,7 @@ from .plan import (
     ref_videos_to_dict,
     reference_video_for_segment,
     refs_to_kwargs_for_context,
-    reinforce_r2v_prompt,
-    reinforce_rv2v_prompt,
-    reinforce_v2v_prompt,
-    usable_ref_audio_indices,
-    drop_unusable_audio_prompt_tags,
+    validate_audio_tags,
 )
 from .progress import report_director_finish, report_director_progress, report_director_segment_preview
 from .h3_motion_context import (
@@ -99,6 +96,7 @@ from .segment_continuity import (
     resolve_prev_segment_output,
 )
 from .vram_cleanup import cleanup_before_decode, cleanup_segment_vram
+from .runtime_policy import needs_decode_cleanup, SampledMemory
 
 log = logging.getLogger("ComfyUI-MiniMaxH3-Director.director.core")
 
@@ -248,9 +246,9 @@ def _build_minimax_inputs(
         if not ref_images:
             ref_images = None
         # Prefer multi-slot ref_videos (r2v batch cards); fall back to legacy single meta.
-        ref_videos = ref_videos_to_dict(getattr(seg, "ref_videos", None) or [])
+        nframes = max(5, int(getattr(seg, "frame_count", 0) or plan.total_frames or 124))
+        ref_videos = ref_videos_to_dict(getattr(seg, "ref_videos", None) or [], plan.raw, nframes)
         if not ref_videos:
-            nframes = max(5, int(getattr(seg, "frame_count", 0) or plan.total_frames or 124))
             ref_video = reference_video_for_segment(plan, seg, num_frames=nframes)
             if ref_video is not None and ref_video.shape[0] > 0:
                 ref_videos = {"ref_video_0": ref_video}
@@ -333,14 +331,29 @@ def _prune_continuity_working_set(
                 working_set.pop(index, None)
 
 
+def _cached_tail_trim(handoff: dict, previous: torch.Tensor) -> int | None:
+    """Replay a phase cut only on a freshly restored, untrimmed predecessor."""
+    cut = handoff.get("previous_export_cut")
+    if cut is None:
+        return 0
+    if not isinstance(cut, list) or len(cut) != 2 or not all(type(n) is int for n in cut):
+        return None
+    before, after = cut
+    if not 0 < after < before:
+        return None
+    frames = int(previous.shape[0])
+    if frames == after:
+        return 0
+    return before - after if frames == before else None
+
+
 def _poster_frame(tensor: torch.Tensor | None) -> torch.Tensor:
     """1-frame stand-in so IMAGE list length stays valid after a pixel release."""
     if not isinstance(tensor, torch.Tensor) or tensor.ndim != 4 or int(tensor.shape[0]) <= 0:
         # Even 2x2: 1x1 yuv420p from CreateVideo is rejected by Windows Movies & TV.
         return torch.full((1, 2, 2, 3), 0.5)
-    if int(tensor.shape[0]) == 1:
-        return tensor.detach().cpu().contiguous()
-    return tensor[-1:].detach().cpu().contiguous().clone()
+    # Even a one-frame input can be a slice of a much larger allocation.
+    return tensor[-1:].detach().cpu().clone(memory_format=torch.contiguous_format)
 
 
 def _release_segment_pixels(
@@ -355,13 +368,13 @@ def _release_segment_pixels(
     completed_pre_face: dict[int, torch.Tensor] | None = None,
     segment_pre_face: list[torch.Tensor] | None = None,
     retain_frames: bool = False,
+    capture_store: CaptureStorage | None = None,
 ) -> bool:
-    """Drop full-resolution pixels for a finished predecessor. Audio stays.
+    """Retire a finished predecessor after MP4 export and the next continuity pin.
 
-    Replaces IMAGE-list slots with a 1-frame poster. Safe after mp4 + the
-    next segment has already pinned / phase-trimmed this index.
+    Captured clips retain the post-trim pixels. Other exports only need a poster.
     """
-    if retain_frames:
+    if retain_frames and capture_store is None:
         return False
     idx = int(index)
     if idx < 0:
@@ -374,6 +387,20 @@ def _release_segment_pixels(
     had = chunk is not None or pre is not None or pre_face is not None
     if run_pos is not None and run_pos < len(segment_outputs):
         src = chunk if chunk is not None else segment_outputs[run_pos]
+        if retain_frames:
+            # A captured slot must remain a full IMAGE for downstream nodes.
+            # Remove completed_* aliases so the original storage can be freed.
+            if pre is None and run_pos < len(segment_pre_refine):
+                pre = segment_pre_refine[run_pos]
+            if pre_face is None and segment_pre_face is not None and run_pos < len(segment_pre_face):
+                pre_face = segment_pre_face[run_pos]
+            final, pre, pre_face = capture_store.retain(src, pre, pre_face)
+            segment_outputs[run_pos] = final
+            if run_pos < len(segment_pre_refine):
+                segment_pre_refine[run_pos] = pre
+            if segment_pre_face is not None and run_pos < len(segment_pre_face):
+                segment_pre_face[run_pos] = pre_face
+            return False
         poster = _poster_frame(src)
         segment_outputs[run_pos] = poster
         if run_pos < len(segment_pre_refine):
@@ -430,7 +457,7 @@ def execute_director_plan_core(
     clear_vram_between_segments: bool = True,
     clear_vram_before_refine: bool = False,
     clear_vram_before_face_refine: bool = False,
-    clear_vram_before_decode: bool = False,
+    clear_vram_before_decode: bool | None = None,
     export_pre_face_refine: bool = False,
 ) -> tuple[
     torch.Tensor,
@@ -496,6 +523,8 @@ def execute_director_plan_core(
     segment_audios: list[dict[str, Any]] = []
     skipped_no_cache: list[int] = []
     reports: list[str] = [plan_summary(plan), "", "Execution path: ComfyUI official MiniMax H3"]
+    reports.append(f"H3 runtime: prepare={getattr(plan, 'prepare_seconds', 0):.3f}s "
+                   f"attention={getattr(plan, 'h3_attention', 'auto')}")
     if first_pass_sigmas is not None:
         sigma_steps = max(0, len(first_pass_sigmas) - 1)
         reports.append(
@@ -523,7 +552,7 @@ def execute_director_plan_core(
         reports.append("Live preview: OFF — 跳过采样预览。")
     shift_cache = ShiftedModelCache()
     if clear_vram_between_segments:
-        reports.append("VRAM: 段间清理显存已开启（最后一段不清理）。")
+        reports.append("VRAM: 段间清理显存已开启（从第二个执行段开始，每段开始前清理一次）。")
     if clear_vram_before_refine:
         reports.append("VRAM: 二采前清理显存已开启（一采结束后、二采开始前卸载模型）。")
     if clear_vram_before_face_refine:
@@ -620,11 +649,18 @@ def execute_director_plan_core(
     # replaces older IMAGE slots with 1-frame posters.
     segment_export_lengths: dict[int, int] = {}
     export_segments_mode = plan.export_mode == "segments"
+    capture_store = (
+        CaptureStorage()
+        if export_segments_mode and seg_total > 1 and getattr(plan, "capture_segments", False)
+        else None
+    )
 
     def _run_one_segment(
         seg, *, progress_index: int
     ) -> tuple[torch.Tensor, dict[str, Any] | None, torch.Tensor, torch.Tensor]:
         nonlocal held_for_confirmation
+        segment_start = time.perf_counter()
+        memory = SampledMemory(getattr(vae, "device", None))
         if seg.task_key not in SUPPORTED_TASK_KEYS:
             raise ValueError(
                 f"Task '{seg.task_key}' is not supported on MiniMax H3 Director. "
@@ -649,6 +685,14 @@ def execute_director_plan_core(
             if (confirm_first and will_refine) or run_face_refine
             else None
         )
+        cached_export_trim = 0
+        if pre_cache is not None and seg.index - 1 in resampled_this_run:
+            replay = _cached_tail_trim(pre_cache["handoff"], completed_outputs[seg.index - 1])
+            if replay is None:
+                # The restored predecessor no longer has either known length.
+                pre_cache = None
+            else:
+                cached_export_trim = replay
         skip_first_sample = pre_cache is not None
         hold_after_first = confirm_first and will_refine and not skip_first_sample
         held_for_confirmation = held_for_confirmation or hold_after_first
@@ -804,58 +848,20 @@ def execute_director_plan_core(
             phase="prepare", phase_value=1, phase_max=1, **meta,
         )
 
-        positive_prompt = seg.prompt
-
-        if seg.task_key in {"fl2v", "i2v"}:
-            from .fl2v_timeline import reinforce_fl2v_prompt
-
-            has_start = any(getattr(r, "index", None) == 0 for r in (seg.refs or []))
-            has_end = any(getattr(r, "index", None) == 1 for r in (seg.refs or []))
-            if not has_start and not has_end and seg.refs:
-                # Legacy packs without explicit indices: [start] or [start, end].
-                has_start = True
-                has_end = len(seg.refs) >= 2
-            # Strip leftover Director hard-lock wraps; official path does not re-inject.
-            positive_prompt = reinforce_fl2v_prompt(
-                positive_prompt,
-                has_end_frame=has_end,
-                has_start_frame=has_start,
-            )
-        elif seg.task_key == "r2v":
-            ref_idxs = [int(getattr(r, "index", 0)) for r in (seg.refs or []) if r is not None]
-            vid_idxs = [int(getattr(v, "index", 0)) for v in (getattr(seg, "ref_videos", None) or []) if v is not None]
-            audio_idxs = usable_ref_audio_indices(
-                seg.ref_audios, cache=getattr(plan, "audio_decode_cache", None),
-            )
-            positive_prompt = drop_unusable_audio_prompt_tags(positive_prompt, audio_idxs)
-            positive_prompt = reinforce_r2v_prompt(
-                positive_prompt,
-                ref_indices=ref_idxs,
-                video_indices=vid_idxs,
-                audio_indices=audio_idxs,
-            )
-        elif seg.task_key == "v2v":
-            positive_prompt = reinforce_v2v_prompt(positive_prompt)
-        elif seg.task_key == "rv2v":
-            ref_idxs = [int(getattr(r, "index", 0)) for r in (seg.refs or []) if r is not None]
-            audio_idxs = usable_ref_audio_indices(
-                seg.ref_audios, cache=getattr(plan, "audio_decode_cache", None),
-            )
-            positive_prompt = drop_unusable_audio_prompt_tags(positive_prompt, audio_idxs)
-            positive_prompt = reinforce_rv2v_prompt(
-                positive_prompt, ref_indices=ref_idxs, audio_indices=audio_idxs,
-            )
-
         report_director_progress(
             progress_node_id, segment_index=progress_index, segment_total=seg_total,
             phase="context_encode", phase_value=0, phase_max=1, **meta,
         )
 
+        input_start = time.perf_counter()
         # Stock official inputs first (refs / source video / keyframes).
         # prev_tail is unused for r2v/v2v/rv2v here — MC pins after conditioning.
         first_frame, last_frame, ref_images, ref_videos, ref_audios, ref_video_audios = _build_minimax_inputs(
             plan, seg, clip_frames=clip_frames, ctx_w=ctx_w, ctx_h=ctx_h, prev_tail=None,
         )
+
+        if seg.task_key in {"r2v", "rv2v"}:
+            validate_audio_tags(seg.prompt, ref_audios)
 
         # i2v with an explicit new start image = fresh anchor (skip motion context).
         # fl2v keeps last_frame when continuity is on; first_frame yields to context head.
@@ -881,13 +887,15 @@ def execute_director_plan_core(
         ) and audio_vae is None:
             raise ValueError("r2v/v2v/rv2v / reference conditioning requires audio_vae input.")
 
+        input_s = time.perf_counter() - input_start
+        memory.observe()
         # Always build via official MiniMaxH3ImageToVideo / ReferenceToVideo.
         t_cond = time.perf_counter()
         positive, negative, latent, task_hint = run_minimax_conditioning(
             clip=clip,
             vae=vae,
             audio_vae=audio_vae,
-            prompt=positive_prompt,
+            prompt=seg.prompt,
             width=ctx_w,
             height=ctx_h,
             length=sample_len,
@@ -905,6 +913,7 @@ def execute_director_plan_core(
             from .ling_guides import inject_guides
             positive = inject_guides(seg, positive, latent, vae, ctx_w, ctx_h, sample_len)
         cond_s = time.perf_counter() - t_cond
+        memory.observe()
 
         from .semantic_bridge import apply_semantic_bridge
 
@@ -914,6 +923,8 @@ def execute_director_plan_core(
 
         trim_frames = 0
         after_shift = None
+        previous_export_cut = None
+        prev_export_trim = cached_export_trim
         if use_motion_context:
             # Pin audio from previous AV latent whenever available.
             # Do not gate on decode_audio — mute only skips final audio decode.
@@ -961,6 +972,7 @@ def execute_director_plan_core(
                     context_end_frame=prev_end_frame,
                     audio_context_length=DEFAULT_AUDIO_CONTEXT_FRAMES,
                 )
+        if use_motion_context or cached_export_trim:
             # Phase-align can pin a few frames before the previous export end.
             # Drop that orphaned tail so concat does not replay it at the seam.
             trimmed_prev_export = 0
@@ -1122,6 +1134,8 @@ def execute_director_plan_core(
                                 f"updated after continuity trim → {mp4_path}"
                             )
                     trimmed_prev_export = int(prev_export_trim)
+                    after = int(prev_chunk.shape[0])
+                    previous_export_cut = [after + trimmed_prev_export, after]
                     log.info(
                         "Director continuity: trimmed %df from seg #%d export "
                         "(phase-align pin gap)",
@@ -1135,6 +1149,7 @@ def execute_director_plan_core(
                         prev_export_trim,
                         prev_idx + 1,
                     )
+        if use_motion_context:
             handoff_label = "guide+redraw" if is_continue_mode(plan) else "guide"
             task_hint = f"{task_hint} + {handoff_label} {trim_frames}f"
             pin_note = describe_pin_window(prev_av, trim_frames, end_frame=prev_end_frame)
@@ -1170,9 +1185,11 @@ def execute_director_plan_core(
             phase="context_encode", phase_value=1, phase_max=1, **meta,
         )
 
-        # Single / last segment: skip — official H3 also keeps models loaded.
+        before_sample_s = 0.0
         if clear_vram_between_segments and seg_total > 1:
+            cleanup_start = time.perf_counter()
             cleanup_segment_vram(enabled=True, unload_models=True)
+            before_sample_s = time.perf_counter() - cleanup_start
 
         def _report_sample_phase(phase: str, value: float) -> None:
             report_director_progress(
@@ -1226,6 +1243,8 @@ def execute_director_plan_core(
             note = verify_conditions(positive, ref_images, ref_videos, guides)
             log.info("Segment #%d %s", seg.index + 1, note)
             reports.append(note)
+        # The native node has encoded the visual references. Release file-backed RGB inputs.
+        del ref_videos
         t_sample = time.perf_counter()
         if skip_first_sample:
             samples = pre_cache["av_latent"]
@@ -1298,6 +1317,8 @@ def execute_director_plan_core(
                 shift_cache=shift_cache,
             )
 
+        sample_s = 0.0 if skip_first_sample else time.perf_counter() - t_sample
+        memory.observe()
         first_pass_samples = samples
         completed_first_pass_av[seg.index] = first_pass_samples
         first_pass_gpu = None
@@ -1361,6 +1382,7 @@ def execute_director_plan_core(
                 frames=pre_export,
                 low_carry=completed_low_carry.get(seg.index),
                 handoff={
+                    "previous_export_cut": previous_export_cut,
                     "trim_frames": int(trim_frames),
                     "export_frames": int(export_len),
                     "sample_frames": int(sample_len),
@@ -1412,7 +1434,9 @@ def execute_director_plan_core(
                     exc,
                 )
 
+        refine_s = 0.0
         if run_refine:
+            refine_start = time.perf_counter()
             samples, refine_note = apply_segment_refine(
                 plan,
                 seg,
@@ -1439,6 +1463,8 @@ def execute_director_plan_core(
                 prev_tail=prev_tail,
                 shift_cache=shift_cache,
             )
+            refine_s = time.perf_counter() - refine_start
+            memory.observe()
         elif hold_after_first:
             refine_note = (
                 f"先确认一采（已缓存 seed={int(getattr(plan, 'sample_seed', seed) or seed)}，未二采；"
@@ -1451,15 +1477,17 @@ def execute_director_plan_core(
         if first_pass_gpu is not None:
             del first_pass_gpu
             first_pass_gpu = None
-        sample_s = time.perf_counter() - t_sample
+        clean_s = 0.0
 
         # 采样 → 解码之间缺一个显存交接点：AV latent 已经算完，DiT 权重不再参与
         # 解码，但它仍驻留显存，解码时就和 VAE 的解码张量抢空间，动态显存反复
         # 换页，GPU 长时间空转（12GB 卡实测解码 400s+，同一 VAE 单独解码仅 55s）。
         # 这里只卸载 DiT，文本编码器与视频/音频 VAE 保持驻留，下一段复用。
-        if clear_vram_before_decode:
+        # Explicit on/off wins. With the option omitted, only release this DiT under pressure.
+        auto_cleanup = clear_vram_before_decode is None and needs_decode_cleanup(vae, samples, seg_model)
+        if clear_vram_before_decode or auto_cleanup:
             t_clean = time.perf_counter()
-            freed_gb = cleanup_before_decode(enabled=True)
+            freed_gb = cleanup_before_decode(target_model=seg_model.model if auto_cleanup else None)
             clean_s = time.perf_counter() - t_clean
             log.info(
                 "Segment %s/%s: pre-decode VRAM cleanup done in %.1fs (freed %.2f GiB)",
@@ -1467,7 +1495,7 @@ def execute_director_plan_core(
             )
             reports.append(
                 f"Segment {ui_idx + 1}/{timeline_seg_total}: "
-                f"VRAM cleanup before decode (DiT unloaded, VAE kept, {clean_s:.1f}s)"
+                f"VRAM cleanup before decode (free +{freed_gb:.2f} GiB, {clean_s:.1f}s)"
             )
 
         report_director_progress(
@@ -1537,6 +1565,7 @@ def execute_director_plan_core(
         if hold_after_first and pre_chunk is chunk:
             pre_chunk = chunk.clone()
         decode_s = time.perf_counter() - t_decode
+        memory.observe()
         pre_face_chunk = chunk
         if run_face_refine and not hold_after_first:
             if clear_vram_before_face_refine:
@@ -1696,9 +1725,6 @@ def execute_director_plan_core(
                 f"{mp4_export_kind(mp4_path)} saved → {mp4_path}"
             )
 
-        if clear_vram_between_segments and progress_index < seg_total - 1:
-            cleanup_segment_vram(enabled=True)
-
         reports.append(
             f"Segment {ui_idx + 1}/{timeline_seg_total}: {task_hint} "
             f"({target_len} frames, seed={seed}"
@@ -1708,7 +1734,13 @@ def execute_director_plan_core(
             f"Segment {ui_idx + 1} timing: "
             f"cond={cond_s:.1f}s sample={sample_s:.1f}s decode={decode_s:.1f}s "
             f"cache={'skipped' if not write_cache else f'{cache_s:.1f}s'} "
-            f"cleanup={'skipped' if progress_index >= seg_total - 1 else 'between-seg'}"
+            f"cleanup={boundary_cleanup}"
+        )
+        memory.observe()
+        reports.append(
+            f"Segment {ui_idx + 1} stages: inputs={input_s:.3f}s first_cache={int(skip_first_sample)} "
+            f"refine={refine_s:.3f}s pre_sample_gc={before_sample_s:.3f}s pre_decode_gc={clean_s:.3f}s "
+            f"elapsed={time.perf_counter() - segment_start:.3f}s {memory.report()}"
         )
         log.info(
             "MiniMax H3 Director segment %d/%d done (%d frames, task=%s)",
@@ -1716,6 +1748,7 @@ def execute_director_plan_core(
         )
         return chunk, audio_dict, pre_chunk, pre_face_chunk
 
+    boundary_count = 0
     for seg in all_segments:
         # AV latent and decoded refine-pass clips are a rolling continuity
         # working set, not final outputs. At the start of segment N, only N-1
@@ -1737,6 +1770,7 @@ def execute_director_plan_core(
                     _release_segment_pixels(
                         stale,
                         retain_frames=bool(getattr(plan, "capture_segments", False)),
+                        capture_store=capture_store,
                         completed_outputs=completed_outputs,
                         completed_pre_refine=completed_pre_refine,
                         completed_refine_passes=completed_refine_passes,
@@ -1747,8 +1781,14 @@ def execute_director_plan_core(
                         segment_pre_face=segment_pre_face,
                     )
         if seg.index in run_indices:
+            # The previous segment's local tensors have gone out of scope here.
+            # Keep the separate post-conditioning clearance for low VRAM.
+            boundary_cleanup = "skipped"
             if clear_vram_between_segments and segment_outputs:
+                t_boundary = time.perf_counter()
                 cleanup_segment_vram(enabled=True)
+                boundary_count += 1
+                boundary_cleanup = f"between-seg#{boundary_count}({time.perf_counter() - t_boundary:.3f}s)"
             try:
                 chunk, audio_dict, pre_chunk, pre_face_chunk = _run_one_segment(
                     seg, progress_index=progress_pos[seg.index]
@@ -1766,6 +1806,7 @@ def execute_director_plan_core(
                 _release_segment_pixels(
                     seg.index - 1,
                     retain_frames=bool(getattr(plan, "capture_segments", False)),
+                    capture_store=capture_store,
                     completed_outputs=completed_outputs,
                     completed_pre_refine=completed_pre_refine,
                     completed_refine_passes=completed_refine_passes,
@@ -1780,6 +1821,9 @@ def execute_director_plan_core(
                 output_pre_chunks.append(pre_chunk)
                 output_pre_face_chunks.append(pre_face_chunk)
                 output_segments.append(seg)
+            # Selected runs can skip slots. Do not pin a retired predecessor via
+            # these loop locals while the next selected segment is sampling.
+            del chunk, pre_chunk, pre_face_chunk
             continue
 
         if plan.export_mode != "all":
@@ -2004,6 +2048,13 @@ def execute_director_plan_core(
             segment_outputs = list(export_chunks)
             segment_audios = export_audios
             export_frame_counts = [int(chunk.shape[0]) for chunk in export_chunks]
+    if capture_store is not None and (capture_store.mapped_bytes or capture_store.disabled):
+        reports.append(
+            f"Segment capture: {capture_store.mapped_bytes / (1 << 20):.1f} MiB file-backed "
+            f"in {capture_store.elapsed:.3f}s"
+            + (" (backing unavailable, retained remaining frames in RAM)" if capture_store.disabled else "")
+        )
+    reports.append(f"VRAM: between-segment cleanup calls={boundary_count}")
     shift_cache.clear()
     if clear_vram_between_segments:
         cleanup_segment_vram(enabled=True, unload_models=False)

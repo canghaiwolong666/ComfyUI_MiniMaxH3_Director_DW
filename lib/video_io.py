@@ -284,6 +284,7 @@ def load_video_resampled(
     storage_height: int | None = None,
     long_edge: int = 848,
     hold_past_eof: bool = True,
+    include_source_end: bool = False,
 ) -> torch.Tensor:
     """Decode selected resampled frame indices from a video file.
 
@@ -319,16 +320,24 @@ def load_video_resampled(
     fallback: np.ndarray | None = None
     eof_warned = False
     native_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    next_native = 0  # Newly opened VideoCapture starts at the first frame.
 
     for src_idx in unique:
         t_sec = max(0.0, src_idx / float(frame_rate or 24.0))
         native_frame = int(round(t_sec * native_fps))
         if native_count > 0:
-            native_frame = min(native_frame, native_count - 1)
+            # A downsampled last tick can precede the source endpoint by several frames.
+            if include_source_end and src_idx == unique[-1]:
+                native_frame = native_count - 1
+            else:
+                native_frame = min(native_frame, native_count - 1)
         # Past the last decoded frame: timeline clips hold; refs stop (no fake tail).
-        if fallback is not None and native_count > 0 and int(round(t_sec * native_fps)) >= native_count:
-            if not hold_past_eof:
-                break
+        # Rounding can reach native_count half a frame before the real end
+        # (e.g. tick 119 at 24 fps from a 5 s, 12 fps source). That tick is valid.
+        past_end = native_count > 0 and t_sec >= native_count / native_fps
+        if past_end and not hold_past_eof:
+            break
+        if past_end and fallback is not None:
             decoded[src_idx] = fallback
             if not eof_warned:
                 log.warning(
@@ -340,8 +349,26 @@ def load_video_resampled(
                 )
                 eof_warned = True
             continue
-        cap.set(cv2.CAP_PROP_POS_FRAMES, native_frame)
-        ok, bgr = cap.read()
+        # One forward decode for adjacent requests, including modest downsampling.
+        # Reuse the RGB result when upsampling maps several ticks to one frame.
+        if fallback is not None and next_native is not None and native_frame == next_native - 1:
+            decoded[src_idx] = fallback
+            continue
+        sequential = next_native is not None and 0 <= native_frame - next_native <= 8
+        if sequential:
+            for _ in range(native_frame - next_native):
+                if not cap.grab():
+                    sequential = False
+                    break
+        if sequential:
+            ok, bgr = cap.read()
+        if not sequential or not ok or bgr is None:
+            # Sparse request or decoder hiccup: retry the exact requested frame.
+            if cap.set(cv2.CAP_PROP_POS_FRAMES, native_frame):
+                ok, bgr = cap.read()
+            else:
+                ok, bgr = False, None
+        next_native = native_frame + 1 if ok and bgr is not None else None
         if not ok or bgr is None:
             if fallback is not None:
                 if not hold_past_eof:
@@ -372,7 +399,8 @@ def load_video_resampled(
             bgr = cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE)
         if (bgr.shape[1], bgr.shape[0]) != (out_w, out_h):
             bgr = cv2.resize(bgr, (out_w, out_h), interpolation=cv2.INTER_AREA)
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        # Keep decoded frames compact until the final float32 batch is allocated.
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         decoded[src_idx] = rgb
         fallback = rgb
 
@@ -385,15 +413,17 @@ def load_video_resampled(
         rows = [decoded[int(idx)] for idx in frame_indices if int(idx) in decoded]
         if not rows:
             raise ValueError(f"No frames decoded from video: {path}")
-        return torch.from_numpy(np.stack(rows, axis=0))
+    else:
+        rows = []
+        last = next(iter(decoded.values()))
+        for idx in frame_indices:
+            rows.append(decoded.get(int(idx), last))
+            last = rows[-1]
 
-    rows = []
-    last = next(iter(decoded.values()))
-    for idx in frame_indices:
-        rows.append(decoded.get(int(idx), last))
-        last = rows[-1]
-
-    return torch.from_numpy(np.stack(rows, axis=0))
+    batch = np.empty((len(rows), *rows[0].shape), dtype=np.float32)
+    for index, rgb in enumerate(rows):
+        np.divide(rgb, np.float32(255.0), out=batch[index], dtype=np.float32)
+    return torch.from_numpy(batch)
 
 
 def _aspect_ratio(w: int, h: int) -> float:
@@ -646,6 +676,18 @@ def _decode_timeline_entries(
     return torch.stack(rows, dim=0)
 
 
+def _reference_indices(offset: int, count: int, limit: int) -> list[int]:
+    """Fit the available interval to the nearest legal H3 grid, retaining both endpoints."""
+    if count < 5:
+        raise ValueError("H3 参考视频的可用片段不足 5 帧")
+    # The native H3 node otherwise silently discards up to 16 frames at the end.
+    blocks = min((count - 5 + 8) // 17, (limit - 5) // 17)
+    aligned = 5 + 17 * blocks
+    if aligned == count:
+        return list(range(offset, offset + count))
+    return [offset + round(i * (count - 1) / (aligned - 1)) for i in range(aligned)]
+
+
 def load_reference_video_clip(
     ref_block: dict,
     timeline: dict,
@@ -672,8 +714,10 @@ def load_reference_video_clip(
         or timeline.get("refMaxSize")
         or 848
     )
-    count = max(1, int(num_frames))
+    count = max(5, int(num_frames))
     offset = max(0, int(start_frame))
+    duration_known = False
+    include_source_end = False
     try:
         meta = probe_video_file(path)
         duration = float(meta.get("duration") or 0.0)
@@ -682,18 +726,16 @@ def load_reference_video_clip(
         if duration <= 0 and native_count > 0 and native_fps > 0:
             duration = native_count / native_fps
         if duration > 0:
-            last_idx = max(0, int(duration * float(frame_rate or 24.0) + 1e-6) - 1)
-            if last_idx < offset:
-                log.warning(
-                    "Reference video %s is shorter than start_frame=%d; using the last readable frames.",
-                    path,
-                    offset,
-                )
-                offset = last_idx
+            # The stream duration is rounded to microseconds by ffprobe.
+            last_idx = max(0, int((duration + 0.5e-6) * frame_rate) - 1)
+            include_source_end = duration <= (offset + count) / frame_rate + 0.5e-6
             count = min(count, last_idx - offset + 1)
+            duration_known = True
     except Exception as exc:
         log.debug("Reference video probe failed for %s: %s", path, exc)
-    frame_indices = list(range(offset, offset + max(1, count)))
+    if count <= 0:
+        raise ValueError("H3 参考视频的起始位置已超出可用帧范围")
+    frame_indices = _reference_indices(offset, count, max(5, int(num_frames)))
     tensor = load_video_resampled(
         path,
         frame_rate,
@@ -702,17 +744,17 @@ def load_reference_video_clip(
         storage_height=ref_block.get("storageHeight"),
         long_edge=long_edge,
         hold_past_eof=False,
+        include_source_end=include_source_end,
     )
     got = int(tensor.shape[0]) if tensor is not None else 0
     wanted = max(1, int(num_frames))
-    if got > 0 and got < wanted:
-        log.info(
-            "Reference video %s: %d frame(s) at %.2ffps (not padded to segment %d).",
-            path,
-            got,
-            float(frame_rate or 24.0),
-            wanted,
-        )
+    if got != len(frame_indices):
+        # Container duration may be unavailable. Never pretend an incomplete read is a full clip.
+        if duration_known:
+            raise ValueError(f"H3 参考视频解码不完整，预计 {len(frame_indices)} 帧，实际 {got} 帧")
+        tensor = tensor[_reference_indices(0, got, max(5, wanted))]
+    if count != len(frame_indices):
+        log.info("H3 reference: %d frames aligned to %d (segment %d)", count, len(frame_indices), wanted)
     return tensor
 
 

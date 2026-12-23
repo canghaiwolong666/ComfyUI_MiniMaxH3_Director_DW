@@ -107,7 +107,7 @@ def _normalize_shots(raw_shots: list | None, *, frame_rate: float = 24.0) -> lis
             "timeline_start": cursor,
             "width": int((dim_src or {}).get("width") or 0),
             "height": int((dim_src or {}).get("height") or 0),
-            "prompt": (item.get("prompt") or "").strip(),
+            "prompt": (item.get("prompt") or ""),
             "negativePrompt": (
                 item.get("negativePrompt")
                 or item.get("negative_prompt")
@@ -226,21 +226,6 @@ def fl2v_prompt_body_only(prompt: str) -> str:
     if text.startswith("中间过程："):
         text = text[len("中间过程：") :].strip()
     return text
-
-
-def reinforce_fl2v_prompt(
-    prompt: str,
-    *,
-    has_end_frame: bool = False,
-    has_start_frame: bool = True,
-) -> str:
-    """Official ImageToVideo path: user/PE prompt only. Keyframes lock the frames.
-
-    ``has_*_frame`` is kept for callers; frames are encoded as latents, not as
-    Chinese lock sentences. Legacy wraps are stripped so old timelines stay clean.
-    """
-    del has_end_frame, has_start_frame
-    return fl2v_prompt_body_only(prompt)
 
 
 def is_fl2v_timeline(timeline: dict, task_key: str = "") -> bool:
@@ -380,7 +365,7 @@ def _normalize_keyframes(raw: list[dict] | None) -> list[dict]:
                 "start": start,
                 "length": fc,
                 "frameCount": fc,
-                "prompt": (item.get("prompt") or "").strip(),
+                "prompt": (item.get("prompt") or ""),
                 "negativePrompt": (
                     item.get("negativePrompt")
                     or item.get("negative_prompt")
@@ -590,7 +575,7 @@ def build_fl2v_director_plan(
     assert_minimax_canvas(out_w, out_h)
 
     export_mode = _resolve_export_mode(output_block)
-    fallback_prompt = (global_block.get("prompt") or global_prompt or "").strip()
+    fallback_prompt = (global_block.get("prompt") or global_prompt or "")
     fallback_negative = (
         global_block.get("negativePrompt")
         or global_block.get("negative_prompt")
@@ -616,12 +601,7 @@ def build_fl2v_director_plan(
         end_kf = shot.get("end")
         start_f = int(shot.get("timeline_start") or 0)
         fc = max(MIN_FL2V_FRAMES, int(shot["frameCount"]))
-        user_prompt = (shot.get("prompt") or "").strip() or fallback_prompt
-        full_prompt = reinforce_fl2v_prompt(
-            user_prompt,
-            has_end_frame=end_kf is not None,
-            has_start_frame=start_kf is not None,
-        )
+        full_prompt = (shot.get("prompt") or "") or fallback_prompt
         shot_negative = (
             (shot.get("negativePrompt") or "").strip()
             or fallback_negative
